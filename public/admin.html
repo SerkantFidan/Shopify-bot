@@ -52,11 +52,14 @@
         headers: { 'Content-Type': 'application/json', 'x-admin-password': pwEl.value },
         body: JSON.stringify({ title: title.value, price: price.value, collectionTitle: col.value, features: feat.value, status: st.value })
       });
+      const d = await r.json().catch(() => ({}));
       if (r.ok) { title.value = ''; price.value = ''; col.value = ''; feat.value = ''; loadQueue(); }
-      else alert('Error creating draft');
+      else alert('Error: ' + (d.error || r.status));
     }
     async function act(id, a) {
-      await fetch('/api/approvals/' + id + '/' + a, { method: 'POST', headers: { 'x-admin-password': pwEl.value } });
+      const r = await fetch('/api/approvals/' + id + '/' + a, { method: 'POST', headers: { 'x-admin-password': pwEl.value } });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) alert('Error: ' + (d.error || r.status));
       loadQueue();
     }
     if (pwEl.value) loadQueue();
