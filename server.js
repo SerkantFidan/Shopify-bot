@@ -15,10 +15,12 @@ const ai = new GoogleGenAI();
 const SHOP = process.env.SHOPIFY_STORE_DOMAIN;
 const CLIENT_ID = process.env.SHOPIFY_CLIENT_ID;
 const CLIENT_SECRET = process.env.SHOPIFY_CLIENT_SECRET;
+const ADMIN_PASS = process.env.ADMIN_PASSWORD || 'change-me';
 const API_VERSION = '2026-01';
 
 let cachedToken = null;
 let tokenExpiresAt = 0;
+const pendingApprovals = [];
 
 async function getAdminToken() {
   if (cachedToken && Date.now() < tokenExpiresAt) return cachedToken;
@@ -50,6 +52,12 @@ async function shopifyGraphQL(query, variables = {}) {
   return json.data;
 }
 
+function requireAdmin(req, res, next) {
+  const pass = req.headers['x-admin-password'] || req.query.password;
+  if (pass !== ADMIN_PASS) return res.status(401).json({ error: 'Unauthorized' });
+  next();
+}
+
 function verifyShopifyWebhook(req, res, next) {
   const hmac = req.get('X-Shopify-Hmac-Sha256');
   const hash = crypto.createHmac('sha256', process.env.SHOPIFY_WEBHOOK_SECRET || '').update(req.rawBody, 'utf8').digest('base64');
@@ -57,69 +65,98 @@ function verifyShopifyWebhook(req, res, next) {
   next();
 }
 
-app.post('/api/content/optimize-product', async (req, res) => {
+// Draft a new product + optional collection (waits for your approval)
+app.post('/api/drafts/product', requireAdmin, async (req, res) => {
+  try {
+    const { title, price, collectionTitle, features, status } = req.body;
+    const aiRes = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: `Write an SEO HTML product description for "${title}". Details: ${features}. Use <p>, <ul>, <li> tags only.`,
+    });
+    const item = {
+      id: crypto.randomUUID(),
+      type: 'CREATE_PRODUCT',
+      createdAt: new Date().toISOString(),
+      summary: `New Product: ${title} ($${price})${collectionTitle ? `[Collection: ${collectionTitle}]` : ''}`,
+      payload: { title, price: String(price), collectionTitle, descriptionHtml: aiRes.text.trim(), status: status || 'DRAFT' }
+    };
+    pendingApprovals.unshift(item);
+    res.json({ success: true, item });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Draft SEO update for existing product (waits for your approval)
+app.post('/api/content/optimize-product', requireAdmin, async (req, res) => {
   try {
     const { productId, title, features } = req.body;
     const aiRes = await ai.models.generateContent({
       model: 'gemini-2.5-flash',
       contents: `Write an SEO HTML product description for "${title}". Features: ${features}. Use <p>, <ul>, <li> tags only.`,
     });
-    const mutation = `mutation updateProduct($input: ProductInput!) { productUpdate(input: $input) { product { id title } userErrors { field message } } }`;
-    const result = await shopifyGraphQL(mutation, { input: { id: productId, descriptionHtml: aiRes.text.trim() } });
-    res.json({ success: true, result });
+    const item = {
+      id: crypto.randomUUID(),
+      type: 'UPDATE_PRODUCT',
+      createdAt: new Date().toISOString(),
+      summary: `SEO Update for: ${title}`,
+      payload: { productId, title, descriptionHtml: aiRes.text.trim() }
+    };
+    pendingApprovals.unshift(item);
+    res.json({ success: true, item });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-async function runStoreHealthCheck() {
-  if (!SHOP) return;
-  const storeUrl = `https://${SHOP}`;
-  const alertUrl = process.env.ALERT_WEBHOOK_URL;
-  const start = Date.now();
+// List, Approve, or Reject queued actions
+app.get('/api/approvals', requireAdmin, (req, res) => res.json({ items: pendingApprovals }));
+
+app.post('/api/approvals/:id/approve', requireAdmin, async (req, res) => {
+  const idx = pendingApprovals.findIndex(x => x.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Not found' });
+  const item = pendingApprovals[idx];
   try {
-    const res = await fetch(storeUrl);
-    const latency = Date.now() - start;
-    if (!res.ok || latency > 3500) {
-      const msg = `Storefront Alert: ${storeUrl} returned ${res.status} in ${latency}ms.`;
-      if (alertUrl) await fetch(alertUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: msg }) });
+    if (item.type === 'CREATE_PRODUCT') {
+      const pRes = await shopifyGraphQL(
+        `mutation createProd($input: ProductInput!) { productCreate(input:$input) { product { id title } userErrors { field message } } }`,
+        { input: { title: item.payload.title, descriptionHtml: item.payload.descriptionHtml, status: item.payload.status } }
+      );
+      const prodId = pRes.productCreate.product?.id;
+      if (prodId && item.payload.collectionTitle) {
+        await shopifyGraphQL(
+          `mutation createCol($input: CollectionInput!) { collectionCreate(input:$input) { collection { id } userErrors { field message } } }`,
+          { input: { title: item.payload.collectionTitle, products: [prodId] } }
+        );
+      }
+    } else if (item.type === 'UPDATE_PRODUCT') {
+      await shopifyGraphQL(
+        `mutation updateProduct($input: ProductInput!) { productUpdate(input:$input) { product { id } userErrors { field message } } }`,
+        { input: { id: item.payload.productId, descriptionHtml: item.payload.descriptionHtml } }
+      );
+    } else if (item.type === 'TAG_CUSTOMER') {
+      await shopifyGraphQL(
+        `mutation addTags($id: ID!,$tags: [String!]!) { tagsAdd(id: $id, tags:$tags) { userErrors { field message } } }`,
+        { id: item.payload.customerId, tags: item.payload.tags }
+      );
     }
-  } catch (err) {
-    if (alertUrl) await fetch(alertUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: `Storefront unreachable: ${err.message}` }) });
-  }
-}
-cron.schedule('*/15 * * * *', runStoreHealthCheck);
-
-app.post('/api/chat', async (req, res) => {
-  try {
-    const { message, email } = req.body;
-    const catalogData = await shopifyGraphQL(`{ products(first: 15, query: "status:ACTIVE") { edges { node { title priceRangeV2 { minVariantPrice { amount currencyCode } } totalInventory } } } }`);
-    const productsContext = catalogData.products.edges.map(({ node }) => `- ${node.title}: ${node.priceRangeV2.minVariantPrice.amount} ${node.priceRangeV2.minVariantPrice.currencyCode} (Stock: ${node.totalInventory})`).join('\n');
-    if (email) console.log(`[Lead] ${email}: ${message}`);
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: message,
-      config: { systemInstruction: `You are a helpful Shopify store assistant. Use ONLY this catalog:\n${productsContext}` }
-    });
-    res.json({ reply: response.text });
-  } catch (err) { res.status(500).json({ error: 'Assistant unavailable' }); }
+    pendingApprovals.splice(idx, 1);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/webhooks/orders-create', verifyShopifyWebhook, async (req, res) => {
-  res.status(200).send('OK');
-  const totalPrice = parseFloat(req.body.total_price || 0);
-  const customerId = req.body.customer?.admin_graphql_api_id;
-  if (totalPrice >= 250 && customerId) {
-    await shopifyGraphQL(`mutation addTags($id: ID!, $tags: [String!]!) { tagsAdd(id: $id, tags: $tags) { userErrors { field message } } }`, { id: customerId, tags: ['VIP', 'High-Value'] });
-  }
+app.post('/api/approvals/:id/reject', requireAdmin, (req, res) => {
+  const idx = pendingApprovals.findIndex(x => x.id === req.params.id);
+  if (idx !== -1) pendingApprovals.splice(idx, 1);
+  res.json({ success: true });
 });
 
-app.post('/webhooks/inventory-update', verifyShopifyWebhook, async (req, res) => {
-  res.status(200).send('OK');
-  if (req.body.available !== null && req.body.available <= 5) {
-    console.log(`[Ops] Low stock: Item ${req.body.inventory_item_id} has ${req.body.available} left.`);
-  }
-});
-
-app.get('/health', (req, res) => res.status(200).json({ status: 'ok', uptime: Math.floor(process.uptime()) }));
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Shopify Bot running on port ${PORT}`));
+// Password-protected Approval & Product Builder UI
+app.get('/admin', (req, res) => {
+  res.send(`<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>KCA Depot Bot Control</title>
+  <style>body{font-family:sans-serif;max-width:720px;margin:24px auto;padding:0 16px;background:#f8f9fa;color:#111}
+  .card{background:#fff;padding:16px;border-radius:10px;border:1px solid #ddd;margin-bottom:16px}
+  input,textarea,select{width:100%;padding:10px;margin:6px 0 12px;border:1px solid #ccc;border-radius:6px;box-sizing:border-box}
+  button{background:#111;color:#fff;border:none;padding:10px 16px;border-radius:6px;cursor:pointer;font-weight:600}
+  button.ok{background:#15803d}button.no{background:#b91c1c;margin-left:8px}</style></head><body>
+  <h2>KCA Depot — Approval & Product Control</h2>
+  <div class="card"><label>Admin Password</label><input id="pw" type="password" placeholder="Enter ADMIN_PASSWORD">
+  <button onclick="loadQueue()">Unlock & Refresh Queue</button></div>
+  <div class="card"><h3>Draft New Product / Group</h3>
+  <input id="title" placeholder="Product Title (e.g., Heavy Duty Glass
