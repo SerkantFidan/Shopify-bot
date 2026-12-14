@@ -67,7 +67,7 @@ app.post('/api/drafts/product', requireAdmin, async (req, res) => {
   try {
     const { title, price, collectionTitle, features, status } = req.body;
     const aiRes = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      : 'gemini-3.5-flash-lite',
       contents: `Write an SEO HTML product description for "${title}". Details: ${features}. Use <p>, <ul>, <li> tags only.`,
     });
     const item = {
