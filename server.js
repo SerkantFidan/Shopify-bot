@@ -48,6 +48,39 @@ async function shopifyGraphQL(query, variables = {}) {
   return json.data;
 }
 
+async function publishToAllChannels(resourceId) {
+  const pubData = await shopifyGraphQL(`{ publications(first: 10) { edges { node { id } } } }`);
+  const input = pubData.publications.edges.map(({ node }) => ({ publicationId: node.id }));
+  if (input.length) {
+    await shopifyGraphQL(
+      `mutation pub($id: ID!, $input: [PublicationInput!]!) { publishablePublish(id: $id, input: $input) { userErrors { message } } }`,
+      { id: resourceId, input }
+    );
+  }
+}
+
+async function findOrCreateCollection(title, productId) {
+  const search = await shopifyGraphQL(
+    `query findCol($q: String!) { collections(first: 5, query: $q) { edges { node { id title } } } }`,
+    { q: `title:'${title.replace(/'/g, "\\'")}'` }
+  );
+  const existing = search.collections.edges.find(({ node }) => node.title.toLowerCase() === title.trim().toLowerCase())?.node;
+  if (existing) {
+    await shopifyGraphQL(
+      `mutation addProd($id: ID!, $productIds: [ID!]!) { collectionAddProducts(id: $id, productIds: $productIds) { userErrors { message } } }`,
+      { id: existing.id, productIds: [productId] }
+    );
+    return existing.id;
+  }
+  const created = await shopifyGraphQL(
+    `mutation createCol($input: CollectionInput!) { collectionCreate(input: $input) { collection { id } userErrors { message } } }`,
+    { input: { title: title.trim(), products: [productId] } }
+  );
+  const colId = created.collectionCreate.collection?.id;
+  if (colId) await publishToAllChannels(colId).catch(() => {});
+  return colId;
+}
+
 function requireAdmin(req, res, next) {
   const pass = req.headers['x-admin-password'] || req.query.password;
   if (pass !== ADMIN_PASS) return res.status(401).json({ error: 'Unauthorized' });
@@ -73,80 +106,3 @@ app.post('/api/drafts/product', requireAdmin, async (req, res) => {
     const item = {
       id: crypto.randomUUID(),
       type: 'CREATE_PRODUCT',
-      summary: `New Product: ${title} ($${price}) ${collectionTitle ? `[Collection: ${collectionTitle}]` : ''}`,
-      payload: { title, price: String(price), collectionTitle, descriptionHtml: aiRes.text.trim(), status: status || 'DRAFT' }
-    };
-    pendingApprovals.unshift(item);
-    res.json({ success: true, item });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.get('/api/approvals', requireAdmin, (req, res) => res.json({ items: pendingApprovals }));
-
-app.post('/api/approvals/:id/approve', requireAdmin, async (req, res) => {
-  const idx = pendingApprovals.findIndex(x => x.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'Not found' });
-  const item = pendingApprovals[idx];
-  try {
-    if (item.type === 'CREATE_PRODUCT') {
-      const pRes = await shopifyGraphQL(
-        `mutation createProd($input: ProductInput!) { productCreate(input: $input) { product { id title } userErrors { field message } } }`,
-        { input: { title: item.payload.title, descriptionHtml: item.payload.descriptionHtml, status: item.payload.status } }
-      );
-      const prodId = pRes.productCreate.product?.id;
-      if (prodId && item.payload.collectionTitle) {
-        await shopifyGraphQL(
-          `mutation createCol($input: CollectionInput!) { collectionCreate(input: $input) { collection { id } userErrors { field message } } }`,
-          { input: { title: item.payload.collectionTitle, products: [prodId] } }
-        );
-      }
-    } else if (item.type === 'TAG_CUSTOMER') {
-      await shopifyGraphQL(
-        `mutation addTags($id: ID!, $tags: [String!]!) { tagsAdd(id: $id, tags: $tags) { userErrors { field message } } }`,
-        { id: item.payload.customerId, tags: item.payload.tags }
-      );
-    }
-    pendingApprovals.splice(idx, 1);
-    res.json({ success: true });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/api/approvals/:id/reject', requireAdmin, (req, res) => {
-  const idx = pendingApprovals.findIndex(x => x.id === req.params.id);
-  if (idx !== -1) pendingApprovals.splice(idx, 1);
-  res.json({ success: true });
-});
-
-app.post('/api/chat', async (req, res) => {
-  try {
-    const { message } = req.body;
-    const catalogData = await shopifyGraphQL(`{ products(first: 15, query: "status:ACTIVE") { edges { node { title priceRangeV2 { minVariantPrice { amount currencyCode } } totalInventory } } } }`);
-    const productsContext = catalogData.products.edges.map(({ node }) => `- ${node.title}: ${node.priceRangeV2.minVariantPrice.amount} ${node.priceRangeV2.minVariantPrice.currencyCode} (Stock: ${node.totalInventory})`).join('\n');
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: message,
-      config: { systemInstruction: `You are a helpful Shopify store assistant for KCA Depot. Use ONLY this catalog:\n${productsContext}` }
-    });
-    res.json({ reply: response.text });
-  } catch (err) { res.status(500).json({ error: 'Assistant unavailable' }); }
-});
-
-app.post('/webhooks/orders-create', verifyShopifyWebhook, (req, res) => {
-  res.status(200).send('OK');
-  const totalPrice = parseFloat(req.body.total_price || 0);
-  const customerId = req.body.customer?.admin_graphql_api_id;
-  if (totalPrice >= 250 && customerId) {
-    pendingApprovals.unshift({
-      id: crypto.randomUUID(),
-      type: 'TAG_CUSTOMER',
-      summary: `High-Value Order ($${totalPrice}) — Tag Customer VIP?`,
-      payload: { customerId, tags: ['VIP', 'High-Value'] }
-    });
-  }
-});
-
-app.post('/webhooks/inventory-update', verifyShopifyWebhook, (req, res) => res.status(200).send('OK'));
-app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }));
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Shopify Bot running on port ${PORT}`));
