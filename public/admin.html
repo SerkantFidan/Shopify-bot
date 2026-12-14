@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>KCA Depot Bot Control</title>
+  <style>
+    body { font-family: sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; background: #f8f9fa; color: #111; }
+    .card { background: #fff; padding: 16px; border-radius: 10px; border: 1px solid #ddd; margin-bottom: 16px; }
+    input, textarea, select { width: 100%; padding: 10px; margin: 6px 0 12px; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; }
+    button { background: #111; color: #fff; border: none; padding: 10px 16px; border-radius: 6px; cursor: pointer; font-weight: 600; }
+    button.ok { background: #15803d; }
+    button.no { background: #b91c1c; margin-left: 8px; }
+  </style>
+</head>
+<body>
+  <h2>KCA Depot — Approval &amp; Product Control</h2>
+  <div class="card">
+    <label>Admin Password</label>
+    <input id="pw" type="password" placeholder="Enter ADMIN_PASSWORD">
+    <button onclick="loadQueue()">Unlock &amp; Refresh Queue</button>
+  </div>
+  <div class="card">
+    <h3>Draft New Product / Group</h3>
+    <input id="title" placeholder="Product Title (e.g., Heavy Duty Glass Shelf Bracket)">
+    <input id="price" type="number" step="0.01" placeholder="Price (e.g., 24.99)">
+    <input id="col" placeholder="Collection / Group Name (optional, e.g., Shelf Hardware)">
+    <textarea id="feat" rows="3" placeholder="Key specs, dimensions, material..."></textarea>
+    <select id="st">
+      <option value="DRAFT">Save to Shopify as DRAFT (Recommended)</option>
+      <option value="ACTIVE">Publish as ACTIVE immediately on approval</option>
+    </select>
+    <button onclick="draftProd()">Generate AI Draft for My Approval</button>
+  </div>
+  <div id="queue"></div>
+  <script>
+    const pwEl = document.getElementById('pw');
+    pwEl.value = localStorage.getItem('kca_pw') || '';
+    async function loadQueue() {
+      localStorage.setItem('kca_pw', pwEl.value);
+      const r = await fetch('/api/approvals', { headers: { 'x-admin-password': pwEl.value } });
+      if (!r.ok) return alert('Wrong password');
+      const d = await r.json();
+      document.getElementById('queue').innerHTML = '<h3>Pending Approvals (' + d.items.length + ')</h3>' + d.items.map(i =>
+        '<div class="card"><b>' + i.summary + '</b><div style="font-size:13px;margin:8px 0;background:#f3f4f6;padding:8px;border-radius:6px">' + (i.payload.descriptionHtml || JSON.stringify(i.payload)) + '</div>' +
+        '<button class="ok" onclick="act(\'' + i.id + '\',\'approve\')">Approve &amp; Send to Shopify</button>' +
+        '<button class="no" onclick="act(\'' + i.id + '\',\'reject\')">Reject</button></div>'
+      ).join('');
+    }
+    async function draftProd() {
+      const r = await fetch('/api/drafts/product', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-admin-password': pwEl.value },
+        body: JSON.stringify({ title: title.value, price: price.value, collectionTitle: col.value, features: feat.value, status: st.value })
+      });
+      if (r.ok) { title.value = ''; price.value = ''; col.value = ''; feat.value = ''; loadQueue(); }
+      else alert('Error creating draft');
+    }
+    async function act(id, a) {
+      await fetch('/api/approvals/' + id + '/' + a, { method: 'POST', headers: { 'x-admin-password': pwEl.value } });
+      loadQueue();
+    }
+    if (pwEl.value) loadQueue();
+  </script>
+</body>
+</html>
