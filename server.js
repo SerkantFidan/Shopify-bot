@@ -468,6 +468,6 @@ app.post('/webhooks/orders-create', verifyShopifyWebhook, (req, res) => {
 
 app.post('/webhooks/inventory-update', verifyShopifyWebhook, (req, res) => res.status(200).send('OK'));
 app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }));
-
+registerSalesMonitor(app, { shopifyGraphQL, requireAdmin, ai });
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, '0.0.0.0', () => console.log(`Shopify Bot running on port ${PORT}`));
