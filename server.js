@@ -88,27 +88,30 @@ function decodeHtml(str = '') {
 }
 
 async function fetchRenderedHtml(targetUrl) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45000);
-  try {
-    if (SCRAPER_KEY) {
-      const apiUrl = `https://api.scrape.do/?token=${encodeURIComponent(SCRAPER_KEY)}&url=${encodeURIComponent(targetUrl)}&render=true&super=true&geoCode=us&waitUntil=load&customWait=2500`;
+  if (!SCRAPER_KEY) throw new Error('SCRAPER_API_KEY is missing');
+  // Use free-tier compatible render=true without paid super=true
+  const attempts = [
+    `https://api.scrape.do/?token=${encodeURIComponent(SCRAPER_KEY)}&url=${encodeURIComponent(targetUrl)}&render=true&geoCode=us&waitUntil=load&customWait=3000`,
+    `https://api.scrape.do/?token=${encodeURIComponent(SCRAPER_KEY)}&url=${encodeURIComponent(targetUrl)}&render=true`
+  ];
+  let lastStatus = '';
+  for (const apiUrl of attempts) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 45000);
+    try {
       const res = await fetch(apiUrl, { signal: controller.signal });
-      if (res.ok) return await res.text();
-    }
-    const res = await fetch(targetUrl, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
-        'Accept': 'text/html,application/xhtml+xml'
+      const text = await res.text();
+      if (res.ok && text.length > 2000 && !/Access Denied|Reference #[0-9a-f.]+/i.test(text)) {
+        return text;
       }
-    });
-    return res.ok ? await res.text() : '';
-  } catch {
-    return '';
-  } finally {
-    clearTimeout(timer);
+      lastStatus = `HTTP ${res.status}: ${text.slice(0, 120)}`;
+    } catch (err) {
+      lastStatus = err.message;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw new Error(`Scrape failed (${lastStatus})`);
 }
 
 async function scrapeRenderedHafeleProduct(url, customPrice) {
@@ -118,53 +121,60 @@ async function scrapeRenderedHafeleProduct(url, customPrice) {
   let title = '', subtitle = '', price = '', sku = '';
   const images = new Set();
 
-  if (html) {
-    const ldMatches = [...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
-    for (const m of ldMatches) {
-      try {
-        const obj = JSON.parse(m[1].trim());
-        const nodes = Array.isArray(obj) ? obj : (obj['@graph'] || [obj]);
-        for (const n of nodes) {
-          if (n['@type'] === 'Product') {
-            if (n.name) title = decodeHtml(n.name);
-            if (n.description) subtitle = decodeHtml(n.description);
-            if (n.sku) sku = decodeHtml(String(n.sku));
-            const imgs = Array.isArray(n.image) ? n.image : (n.image ? [n.image] : []);
-            imgs.forEach(img => {
-              const u = typeof img === 'string' ? img : img?.url;
-              if (u && u.startsWith('http')) images.add(u);
-            });
-            const offer = Array.isArray(n.offers) ? n.offers[0] : n.offers;
-            if (offer?.price) price = String(offer.price);
-          }
+  // 1. JSON-LD Product data
+  const ldMatches = [...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
+  for (const m of ldMatches) {
+    try {
+      const obj = JSON.parse(m[1].trim());
+      const nodes = Array.isArray(obj) ? obj : (obj['@graph'] || [obj]);
+      for (const n of nodes) {
+        if (n['@type'] === 'Product') {
+          if (n.name) title = decodeHtml(n.name);
+          if (n.description) subtitle = decodeHtml(n.description);
+          if (n.sku) sku = decodeHtml(String(n.sku));
+          const imgs = Array.isArray(n.image) ? n.image : (n.image ? [n.image] : []);
+          imgs.forEach(img => {
+            const u = typeof img === 'string' ? img : img?.url;
+            if (u && u.startsWith('http')) images.add(u);
+          });
+          const offer = Array.isArray(n.offers) ? n.offers[0] : n.offers;
+          if (offer?.price) price = String(offer.price);
         }
-      } catch {}
-    }
+      }
+    } catch {}
+  }
 
-    if (!title) {
-      const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '');
-      if (h1) title = decodeHtml(h1);
-    }
-    if (!subtitle) {
-      const sub = html.match(/<h1[^>]*>[\s\S]*?<\/h1>\s*<(?:p|div|h2)[^>]*>([\s\S]*?)<\/(?:p|div|h2)>/i)?.[1]?.replace(/<[^>]+>/g, '');
-      if (sub && sub.length > 8 && sub.length < 400) subtitle = decodeHtml(sub);
-    }
-    if (!sku) {
-      const itemNo = html.match(/Item\s*no\.?\s*([0-9]{3}\.[0-9]{2}\.[0-9]{3})/i)?.[1];
-      if (itemNo) sku = itemNo;
-    }
-    if (!price) {
-      const priceMatch = html.match(/\$\s*(\d{1,4}(?:,\d{3})*\.\d{2})\s*(?:Per|Suggested|Each|Set)?/i)
-        || html.match(/"price"\s*:\s*"?(\d+(?:\.\d{1,2})?)"?/i);
-      if (priceMatch) price = priceMatch[1].replace(/,/g, '');
-    }
+  // 2. Rendered DOM title, subtitle, SKU, and price
+  if (!title) {
+    const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '');
+    if (h1) title = decodeHtml(h1);
+  }
+  if (!subtitle) {
+    const sub = html.match(/<h1[^>]*>[\s\S]*?<\/h1>\s*<(?:p|div|h2)[^>]*>([\s\S]*?)<\/(?:p|div|h2)>/i)?.[1]?.replace(/<[^>]+>/g, '');
+    if (sub && sub.length > 8 && sub.length < 400) subtitle = decodeHtml(sub);
+  }
+  if (!sku) {
+    const itemNo = html.match(/Item\s*no\.?\s*([0-9]{3}\.[0-9]{2}\.[0-9]{3})/i)?.[1];
+    if (itemNo) sku = itemNo;
+  }
+  if (!price) {
+    const priceMatch = html.match(/\$\s*(\d{1,4}(?:,\d{3})*\.\d{2})\s*(?:Per|Suggested|Each|Set)?/i)
+      || html.match(/"price"\s*:\s*"?(\d+(?:\.\d{1,2})?)"?/i);
+    if (priceMatch) price = priceMatch[1].replace(/,/g, '');
+  }
 
-    const imgMatches = html.match(/https:\/\/images\.hafele\.com\/[^"'\s)]+/gi) || [];
-    for (const rawImg of imgMatches) {
-      const cleanImg = rawImg.replace(/&amp;/g, '&');
-      if (/logo|icon|flag|badge|sprite|placeholder/i.test(cleanImg)) continue;
-      images.add(cleanImg);
-    }
+  // 3. Extract all rendered gallery images (both images.hafele.com and relative /INTERSHOP/static/... product assets)
+  const absImgs = html.match(/https:\/\/(?:images\.hafele\.com|www\.hafele\.com\/INTERSHOP\/static)[^"'\s)]+/gi) || [];
+  for (const rawImg of absImgs) {
+    const cleanImg = rawImg.replace(/&amp;/g, '&');
+    if (/logo|icon|flag|badge|sprite|placeholder|svg/i.test(cleanImg)) continue;
+    images.add(cleanImg);
+  }
+  const relImgs = html.match(/\/INTERSHOP\/static\/[^"'\s)]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\s)]*)?/gi) || [];
+  for (const rel of relImgs) {
+    const cleanRel = rel.replace(/&amp;/g, '&');
+    if (/logo|icon|flag|badge|sprite|placeholder/i.test(cleanRel)) continue;
+    images.add(`https://www.hafele.com${cleanRel}`);
   }
 
   const finalSku = sku || parsed.sku || parsed.masterSku || '';
@@ -173,9 +183,9 @@ async function scrapeRenderedHafeleProduct(url, customPrice) {
   const rawPrice = customPrice || price || '0.00';
   const finalPrice = !isNaN(parseFloat(rawPrice)) ? parseFloat(rawPrice).toFixed(2) : '0.00';
 
-  const textSnippet = html
-    ? decodeHtml(html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ')).slice(0, 4500)
-    : '';
+  const textSnippet = decodeHtml(
+    html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ')
+  ).slice(0, 4500);
 
   return {
     title: finalTitle,
@@ -319,7 +329,7 @@ app.post('/api/drafts/bulk-urls', requireAdmin, async (req, res) => {
     let aiMap = {};
     if (ai && scraped.length) {
       try {
-        const promptLines = scraped.map((it, i) => `${i}: Title="${it.title}" | SKU="${it.sku}" | Subtitle="${it.subtitle}" | PageText="${it.textSnippet.slice(0, 800)}"`).join('\n');
+        const promptLines = scraped.map((it, i) => `${i}: Title="${it.title}" | SKU="${it.sku}" | Subtitle="${it.subtitle}" | PageText="${it.textSnippet.slice(0, 1200)}"`).join('\n');
         const aiRes = await ai.models.generateContent({
           model: 'gemini-3.5-flash-lite',
           contents: `Write clean Shopify HTML product descriptions (<p>, <ul>, <li> tags only) for KCA Depot for each Häfele item below using the exact specs, finishes, capacity, and dimensions found in the text. Return ONLY valid JSON mapping index ("0", "1", ...) to HTML string:\n${promptLines}`
