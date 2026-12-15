@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import path from 'path';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
+import { registerSalesMonitor } from './sales-monitor.js';
 
 dotenv.config();
 const app = express();
