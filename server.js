@@ -9,7 +9,7 @@ dotenv.config();
 const app = express();
 app.use(cors());
 app.use(express.static('public'));
-app.use(express.json({ limit: '2mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
+app.use(express.json({ limit: '4mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 
 const ai = process.env.GEMINI_API_KEY ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }) : null;
 const SHOP = process.env.SHOPIFY_STORE_DOMAIN;
@@ -82,63 +82,152 @@ function parseHafeleUrl(rawUrl) {
   return { title: cleanTitle, sku: formattedSku || sku, rawSku: sku, masterSku };
 }
 
-async function resolveHafeleProductWithSearch(url, parsed, customPrice) {
-  const fallback = {
-    title: parsed.sku ? `${parsed.title} (${parsed.sku})` : parsed.title,
-    sku: parsed.sku || parsed.masterSku || '',
-    price: customPrice && !isNaN(parseFloat(customPrice)) ? parseFloat(customPrice).toFixed(2) : '0.00',
-    descriptionHtml: `<p>${parsed.title}</p><ul><li><strong>Brand:</strong> Häfele</li>${parsed.sku ? `<li><strong>Item No.:</strong> ${parsed.sku}</li>` : ''}</ul>`,
-    images: []
-  };
-  if (!ai) return fallback;
+const BROWSER_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+  'Accept': 'application/json, text/html, */*',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Referer': 'https://www.hafele.com/us/en/'
+};
 
-  try {
-    const res = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: `Look up the official Häfele USA product details for:
-URL: ${url}
-Product Name Hint: ${parsed.title}
-Häfele Item/Article Number: ${parsed.sku || parsed.masterSku}
+async function fetchHafeleApiData(skuCandidate) {
+  if (!skuCandidate) return null;
+  const endpoints = [
+    `https://www.hafele.com/INTERSHOP/rest/WFS/Haefele-HAC-Site/-/products/${encodeURIComponent(skuCandidate)}`,
+    `https://www.hafele.com/INTERSHOP/rest/WFS/Haefele-HAC-Site/en_US/products/${encodeURIComponent(skuCandidate)}`
+  ];
+  for (const ep of endpoints) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      const res = await fetch(ep, { signal: controller.signal, headers: { ...BROWSER_HEADERS, 'Accept': 'application/json' } });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (!data || !data.sku) continue;
 
-Find:
-1. Exact official Häfele product title (include article number in parentheses if helpful, e.g. "Häfele Waste Bin Pull-Out, Matrix, Double (503.15.224)").
-2. Official Häfele US Suggested Retail Price / MSRP in USD (number only, e.g. 370.00).
-3. Exact article number / SKU (e.g. 503.15.224).
-4. Detailed, accurate HTML product description (<p>, <ul>, <li> tags only) including finish, capacity, cabinet opening dimensions, load capacity, mounting type, and what is included.
-5. Direct public product image URLs (https://... ending in .jpg, .jpeg, .png, or .webp) showing this exact Häfele product.
+      const title = data.productName || data.name || '';
+      const shortDesc = data.shortDescription || data.longDescription || '';
+      const rawPrice = data.salePrice?.value ?? data.listPrice?.value ?? data.price?.value ?? data.prices?.[0]?.value ?? '';
+      const price = rawPrice !== '' && !isNaN(parseFloat(rawPrice)) ? parseFloat(rawPrice).toFixed(2) : '';
 
-Return ONLY valid JSON with keys: "title", "sku", "msrp", "descriptionHtml", "images" (array of image URL strings).`,
-      config: {
-        tools: [{ googleSearch: {} }]
+      const attrs = Array.isArray(data.attributes)
+        ? data.attributes
+            .filter(a => a?.name && a?.value && !/^(internal|erp|sap|id)/i.test(a.name))
+            .slice(0, 12)
+            .map(a => `${a.name}: ${Array.isArray(a.value) ? a.value.join(', ') : a.value}`)
+        : [];
+
+      const images = [];
+      if (Array.isArray(data.images)) {
+        for (const img of data.images) {
+          const effective = img?.effectiveUrl || img?.url || '';
+          if (effective) {
+            images.push(effective.startsWith('http') ? effective : `https://www.hafele.com${effective}`);
+          }
+        }
       }
-    });
-
-    const rawText = res.text || '';
-    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return fallback;
-    const data = JSON.parse(jsonMatch[0]);
-
-    const finalSku = String(data.sku || parsed.sku || parsed.masterSku || '').trim();
-    const baseTitle = String(data.title || parsed.title).trim();
-    const finalTitle = finalSku && !baseTitle.includes(finalSku) ? `${baseTitle} (${finalSku})` : baseTitle;
-    const chosenPrice = customPrice || String(data.msrp || '').replace(/[^0-9.]/g, '');
-    const price = chosenPrice && !isNaN(parseFloat(chosenPrice)) ? parseFloat(chosenPrice).toFixed(2) : '0.00';
-
-    const validImages = (Array.isArray(data.images) ? data.images : [])
-      .filter(u => typeof u === 'string' && /^https:\/\/.+\.(jpg|jpeg|png|webp)(\?.*)?$/i.test(u.trim()))
-      .map(u => u.trim())
-      .slice(0, 6);
-
-    return {
-      title: finalTitle,
-      sku: finalSku,
-      price,
-      descriptionHtml: data.descriptionHtml || fallback.descriptionHtml,
-      images: validImages
-    };
-  } catch {
-    return fallback;
+      return { title, shortDesc, price, attrs, images, sku: data.sku };
+    } catch {}
   }
+  return null;
+}
+
+async function fetchHafeleHtmlFallback(url) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    const res = await fetch(url, { signal: controller.signal, headers: BROWSER_HEADERS });
+    clearTimeout(timer);
+    if (!res.ok) return {};
+    const html = await res.text();
+    const title = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '').trim()
+      || html.match(/property=["']og:title["'][^>]*content=["']([^"']+)["']/i)?.[1]?.replace(/\s*\|\s*HÄFELE.*$/i, '').trim() || '';
+    const desc = html.match(/property=["']og:description["'][^>]*content=["']([^"']+)["']/i)?.[1]
+      || html.match(/name=["']description["'][^>]*content=["']([^"']+)["']/i)?.[1] || '';
+    const priceMatch = html.match(/"(?:salePrice|listPrice|price)"\s*:\s*\{?\s*"?value"?\s*:?\s*"?(\d+(?:\.\d{1,2})?)"?/i)
+      || html.match(/\$\s*(\d{1,4}(?:,\d{3})*\.\d{2})/);
+    const price = priceMatch ? priceMatch[1].replace(/,/g, '') : '';
+    const imgs = [...new Set((html.match(/https:\/\/images\.hafele\.com\/[^"'\s)]+/gi) || []).filter(u => !/logo|icon|flag|sprite/i.test(u)))];
+    return { title, shortDesc: desc, price, images: imgs.slice(0, 6) };
+  } catch { return {}; }
+}
+
+async function findDirectHafeleCdnImages(rawSku, masterSku) {
+  const candidates = [];
+  const clean8 = /^\d{8}$/.test(rawSku) ? rawSku : '';
+  if (clean8) {
+    for (let i = 0; i < 4; i++) {
+      candidates.push(`https://images.hafele.com/is/image/hafele/${clean8}_${i}?wid=1000&hei=1000&fmt=jpg`);
+      candidates.push(`https://images.hafele.com/is/image/hafele/1_${clean8}_${i}?wid=1000&hei=1000&fmt=jpg`);
+    }
+  }
+  if (masterSku) {
+    candidates.push(`https://images.hafele.com/is/image/hafele/${masterSku}_0?wid=1000&hei=1000&fmt=jpg`);
+  }
+  const valid = [];
+  for (const imgUrl of candidates) {
+    try {
+      const r = await fetch(imgUrl, { method: 'HEAD', headers: BROWSER_HEADERS });
+      const ct = r.headers.get('content-type') || '';
+      const len = parseInt(r.headers.get('content-length') || '0', 10);
+      if (r.ok && ct.startsWith('image/') && len > 2500) valid.push(imgUrl);
+    } catch {}
+  }
+  return [...new Set(valid)].slice(0, 6);
+}
+
+async function resolveHafeleProductAuto(url, customPrice) {
+  const parsed = parseHafeleUrl(url);
+  // 1. Try Intershop REST JSON with raw 8-digit SKU, formatted SKU, or MasterSKU
+  let apiData = await fetchHafeleApiData(parsed.rawSku);
+  if (!apiData && parsed.sku !== parsed.rawSku) apiData = await fetchHafeleApiData(parsed.sku);
+  if (!apiData && parsed.masterSku && parsed.masterSku !== parsed.rawSku) apiData = await fetchHafeleApiData(parsed.masterSku);
+
+  // 2. Fallback to HTML parsing if REST endpoint didn't return data
+  const htmlData = (!apiData || !apiData.price) ? await fetchHafeleHtmlFallback(url) : {};
+
+  const sku = parsed.sku || apiData?.sku || parsed.masterSku || '';
+  const baseTitle = apiData?.title || htmlData.title || parsed.title;
+  const title = sku && !baseTitle.includes(sku) ? `${baseTitle} (${sku})` : baseTitle;
+  const rawPrice = customPrice || apiData?.price || htmlData.price || '0.00';
+  const price = !isNaN(parseFloat(rawPrice)) ? parseFloat(rawPrice).toFixed(2) : '0.00';
+  const shortDesc = apiData?.shortDesc || htmlData.shortDesc || baseTitle;
+  const attrs = apiData?.attrs || [];
+
+  let images = [...new Set([...(apiData?.images || []), ...(htmlData.images || [])])].slice(0, 6);
+  if (!images.length) {
+    images = await findDirectHafeleCdnImages(parsed.rawSku, parsed.masterSku);
+  }
+
+  return { title, sku, price, shortDesc, attrs, images };
+}
+
+async function uploadImageBufferToShopify(imageUrl, filename) {
+  const imgRes = await fetch(imageUrl, { headers: BROWSER_HEADERS });
+  if (!imgRes.ok) return null;
+  const buffer = Buffer.from(await imgRes.arrayBuffer());
+  if (buffer.length < 1000) return null;
+  const mimeType = imgRes.headers.get('content-type') || 'image/jpeg';
+
+  const staged = await shopifyGraphQL(
+    `mutation staged($input: [StagedUploadInput!]!) {
+      stagedUploadsCreate(input: $input) {
+        stagedTargets { url resourceUrl parameters { name value } }
+        userErrors { message }
+      }
+    }`,
+    { input: [{ filename, mimeType, resource: 'PRODUCT_IMAGE', fileSize: String(buffer.length), httpMethod: 'POST' }] }
+  );
+  const target = staged.stagedUploadsCreate.stagedTargets?.[0];
+  if (!target) return null;
+
+  const form = new FormData();
+  for (const p of target.parameters) form.append(p.name, p.value);
+  form.append('file', new Blob([buffer], { type: mimeType }), filename);
+
+  const upRes = await fetch(target.url, { method: 'POST', body: form });
+  if (!upRes.ok) return null;
+  return target.resourceUrl;
 }
 
 async function createShopifyProductFromPayload(payload) {
@@ -174,15 +263,21 @@ async function createShopifyProductFromPayload(payload) {
     );
   }
 
-  const imageList = Array.isArray(payload.images) && payload.images.length ? payload.images : [];
+  const imageList = Array.isArray(payload.images) ? payload.images : [];
   if (imageList.length) {
-    const media = imageList.map(url => ({ originalSource: url, mediaContentType: 'IMAGE', alt: payload.title }));
-    await shopifyGraphQL(
-      `mutation addMedia($productId: ID!, $media: [CreateMediaInput!]!) {
-        productCreateMedia(productId: $productId, media: $media) { mediaUserErrors { message } }
-      }`,
-      { productId: prod.id, media }
-    ).catch(() => {});
+    const media = [];
+    for (let i = 0; i < imageList.length; i++) {
+      const stagedUrl = await uploadImageBufferToShopify(imageList[i], `${(payload.sku || 'hafele').replace(/[^a-z0-9]/gi, '_')}_${i + 1}.jpg`).catch(() => null);
+      if (stagedUrl) media.push({ originalSource: stagedUrl, mediaContentType: 'IMAGE', alt: payload.title });
+    }
+    if (media.length) {
+      await shopifyGraphQL(
+        `mutation addMedia($productId: ID!, $media: [CreateMediaInput!]!) {
+          productCreateMedia(productId: $productId, media: $media) { mediaUserErrors { message } }
+        }`,
+        { productId: prod.id, media }
+      ).catch(() => {});
+    }
   }
 
   if (payload.collectionTitle) await findOrCreateCollection(payload.collectionTitle, prod.id);
@@ -211,13 +306,37 @@ app.post('/api/drafts/bulk-urls', requireAdmin, async (req, res) => {
     const rawLines = String(lines || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     if (!rawLines.length) return res.status(400).json({ error: 'Paste at least one URL.' });
 
-    let added = 0;
+    const resolvedItems = [];
     for (const line of rawLines) {
       const [urlPart, customPrice] = line.split('|').map(s => s.trim());
       if (!urlPart.startsWith('http')) continue;
-      const parsed = parseHafeleUrl(urlPart);
-      const itemData = await resolveHafeleProductWithSearch(urlPart, parsed, customPrice);
-      const msrpNum = parseFloat(itemData.price) || 0;
+      const itemData = await resolveHafeleProductAuto(urlPart, customPrice);
+      resolvedItems.push(itemData);
+    }
+
+    // Single batch Gemini call for all items so it never hits the 15/min free-tier quota
+    let aiMap = {};
+    if (ai && resolvedItems.length) {
+      try {
+        const promptLines = resolvedItems.map((it, i) => `${i}: Title="${it.title}" | SKU="${it.sku}" | Details="${it.shortDesc}" | Specs="${it.attrs.join('; ')}"`).join('\n');
+        const aiRes = await ai.models.generateContent({
+          model: 'gemini-3.5-flash-lite',
+          contents: `Write clean Shopify HTML product descriptions (<p>, <ul>, <li> tags only) for KCA Depot for each Häfele item below using the exact details and specs given. Return ONLY valid JSON mapping index ("0", "1", ...) to HTML string:\n${promptLines}`
+        });
+        const m = (aiRes.text || '').match(/\{[\s\S]*\}/);
+        if (m) aiMap = JSON.parse(m[0]);
+      } catch {}
+    }
+
+    for (let i = 0; i < resolvedItems.length; i++) {
+      const it = resolvedItems[i];
+      const fallbackBullets = [
+        `<li><strong>Brand:</strong> Häfele</li>`,
+        it.sku ? `<li><strong>Item No.:</strong> ${it.sku}</li>` : '',
+        ...it.attrs.map(a => `<li>${a}</li>`)
+      ].filter(Boolean).join('');
+      const descriptionHtml = aiMap[String(i)] || `<p>${it.shortDesc}</p><ul>${fallbackBullets}</ul>`;
+      const msrpNum = parseFloat(it.price) || 0;
       const tierPreview = msrpNum > 0
         ? ` | W:$${(msrpNum * 0.5).toFixed(2)} D:$${(msrpNum * 0.7).toFixed(2)} C:$${(msrpNum * 0.85).toFixed(2)}`
         : '';
@@ -225,22 +344,21 @@ app.post('/api/drafts/bulk-urls', requireAdmin, async (req, res) => {
       pendingApprovals.unshift({
         id: crypto.randomUUID(),
         type: 'CREATE_PRODUCT',
-        summary: `[${status}] ${itemData.title} — MSRP $${itemData.price}${tierPreview} | ${itemData.images.length} photo(s) [Collection: ${collectionTitle}]`,
+        summary: `[${status}] ${it.title} — MSRP $${it.price}${tierPreview} | ${it.images.length} photo(s) [Collection: ${collectionTitle}]`,
         payload: {
-          title: itemData.title,
-          price: itemData.price,
-          sku: itemData.sku,
+          title: it.title,
+          price: it.price,
+          sku: it.sku,
           vendor: 'Häfele',
           collectionTitle,
-          descriptionHtml: itemData.descriptionHtml,
-          images: itemData.images,
+          descriptionHtml,
+          images: it.images,
           status
         }
       });
-      added++;
     }
 
-    res.json({ success: true, count: added });
+    res.json({ success: true, count: resolvedItems.length });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
