@@ -9,7 +9,7 @@ dotenv.config();
 const app = express();
 app.use(cors());
 app.use(express.static('public'));
-app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
+app.use(express.json({ limit: '2mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 
 const ai = new GoogleGenAI();
 const SHOP = process.env.SHOPIFY_STORE_DOMAIN;
@@ -81,28 +81,41 @@ async function findOrCreateCollection(title, productId) {
   return colId;
 }
 
-function requireAdmin(req, res, next) {
-  const pass = req.headers['x-admin-password'] || req.query.password;
-  if (pass !== ADMIN_PASS) return res.status(401).json({ error: 'Unauthorized' });
-  next();
+function parseHafeleUrl(rawUrl) {
+  const u = new URL(rawUrl.trim());
+  const parts = u.pathname.split('/').filter(Boolean);
+  const prodIdx = parts.indexOf('product');
+  const slug = prodIdx !== -1 && parts[prodIdx + 1] ? parts[prodIdx + 1] : parts[0] || 'hafele-product';
+  const pathSku = prodIdx !== -1 && parts[prodIdx + 2] ? parts[prodIdx + 2] : '';
+  const masterSku = u.searchParams.get('MasterSKU') || '';
+  const sku = pathSku || masterSku;
+  const formattedSku = /^\d{8}$/.test(sku) ? `${sku.slice(0, 3)}.${sku.slice(3, 5)}.${sku.slice(5)}` : sku;
+  const cleanTitle = slug
+    .replace(/-/g, ' ')
+    .replace(/\bhaefele\b/gi, 'Häfele')
+    .replace(/\bkesseboehmer\b/gi, 'Kesseböhmer')
+    .replace(/\b\w/g, c => c.toUpperCase())
+    .trim();
+  return {
+    title: formattedSku ? `${cleanTitle} (${formattedSku})` : cleanTitle,
+    sku: formattedSku || sku,
+    masterSku,
+    sourceUrl: rawUrl.trim()
+  };
 }
 
-function verifyShopifyWebhook(req, res, next) {
-  const hmac = req.get('X-Shopify-Hmac-Sha256');
-  const hash = crypto.createHmac('sha256', process.env.SHOPIFY_WEBHOOK_SECRET || '').update(req.rawBody, 'utf8').digest('base64');
-  if (hash !== hmac) return res.status(401).send('Invalid signature');
-  next();
-}
-
-app.get('/admin', (req, res) => res.sendFile(path.resolve('public/admin.html')));
-
-app.post('/api/drafts/product', requireAdmin, async (req, res) => {
+async function fetchPageMetadata(url) {
   try {
-    const { title, price, collectionTitle, features, status } = req.body;
-    const aiRes = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: `Write an SEO HTML product description for "${title}". Details: ${features}. Use <p>, <ul>, <li> tags only.`,
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept': 'text/html'
+      }
     });
-    const item = {
-      id: crypto.randomUUID(),
-      type: 'CREATE_PRODUCT',
+    clearTimeout(timer);
+    if (!res.ok) return {};
+    const html = await res.text();
+    const ogTitle =
