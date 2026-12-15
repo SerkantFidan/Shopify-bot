@@ -87,9 +87,22 @@ function decodeHtml(str = '') {
   return str.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim();
 }
 
+function upgradeImageRes(rawUrl) {
+  const clean = decodeHtml(rawUrl).split('#')[0];
+  if (clean.includes('images.hafele.com/is/image/')) {
+    const base = clean.split('?')[0];
+    return `${base}?wid=1000&hei=1000&fmt=jpg`;
+  }
+  return clean;
+}
+
+function isBannerOrChromeImage(url, alt = '') {
+  const combined = `${url} ${alt}`.toLowerCase();
+  return /logo|icon|flag|badge|sprite|placeholder|svg|banner|catalog|complete|solutions|inspiration|2025|2026|header|footer|promo|megamenu|nav/.test(combined);
+}
+
 async function fetchRenderedHtml(targetUrl) {
   if (!SCRAPER_KEY) throw new Error('SCRAPER_API_KEY is missing');
-  // Use free-tier compatible render=true without paid super=true
   const attempts = [
     `https://api.scrape.do/?token=${encodeURIComponent(SCRAPER_KEY)}&url=${encodeURIComponent(targetUrl)}&render=true&geoCode=us&waitUntil=load&customWait=3000`,
     `https://api.scrape.do/?token=${encodeURIComponent(SCRAPER_KEY)}&url=${encodeURIComponent(targetUrl)}&render=true`
@@ -119,9 +132,11 @@ async function scrapeRenderedHafeleProduct(url, customPrice) {
   const html = await fetchRenderedHtml(url);
 
   let title = '', subtitle = '', price = '', sku = '';
-  const images = new Set();
+  const ldImages = [];
+  const galleryImages = [];
+  const skuMatchedImages = [];
 
-  // 1. JSON-LD Product data
+  // 1. JSON-LD Product schema (cleanest source of product-only photos)
   const ldMatches = [...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
   for (const m of ldMatches) {
     try {
@@ -135,7 +150,9 @@ async function scrapeRenderedHafeleProduct(url, customPrice) {
           const imgs = Array.isArray(n.image) ? n.image : (n.image ? [n.image] : []);
           imgs.forEach(img => {
             const u = typeof img === 'string' ? img : img?.url;
-            if (u && u.startsWith('http')) images.add(u);
+            if (u && u.startsWith('http') && !isBannerOrChromeImage(u)) {
+              ldImages.push(upgradeImageRes(u));
+            }
           });
           const offer = Array.isArray(n.offers) ? n.offers[0] : n.offers;
           if (offer?.price) price = String(offer.price);
@@ -163,28 +180,59 @@ async function scrapeRenderedHafeleProduct(url, customPrice) {
     if (priceMatch) price = priceMatch[1].replace(/,/g, '');
   }
 
-  // 3. Extract all rendered gallery images (both images.hafele.com and relative /INTERSHOP/static/... product assets)
-  const absImgs = html.match(/https:\/\/(?:images\.hafele\.com|www\.hafele\.com\/INTERSHOP\/static)[^"'\s)]+/gi) || [];
-  for (const rawImg of absImgs) {
-    const cleanImg = rawImg.replace(/&amp;/g, '&');
-    if (/logo|icon|flag|badge|sprite|placeholder|svg/i.test(cleanImg)) continue;
-    images.add(cleanImg);
-  }
-  const relImgs = html.match(/\/INTERSHOP\/static\/[^"'\s)]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\s)]*)?/gi) || [];
-  for (const rel of relImgs) {
-    const cleanRel = rel.replace(/&amp;/g, '&');
-    if (/logo|icon|flag|badge|sprite|placeholder/i.test(cleanRel)) continue;
-    images.add(`https://www.hafele.com${cleanRel}`);
-  }
-
   const finalSku = sku || parsed.sku || parsed.masterSku || '';
   const baseTitle = title || parsed.title;
   const finalTitle = finalSku && !baseTitle.includes(finalSku) ? `${baseTitle} (${finalSku})` : baseTitle;
   const rawPrice = customPrice || price || '0.00';
   const finalPrice = !isNaN(parseFloat(rawPrice)) ? parseFloat(rawPrice).toFixed(2) : '0.00';
 
+  // 3. Isolate main product content area (everything after <h1> up to footer/manuals) so top-nav banners are excluded
+  const h1Pos = html.search(/<h1\b/i);
+  const productBodyHtml = h1Pos !== -1 ? html.slice(h1Pos, h1Pos + 65000) : html;
+
+  const skuDigits = finalSku.replace(/\./g, '');
+  const masterDigits = parsed.masterSku.replace(/^P-/i, '');
+  const titleWords = baseTitle.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 4 && w !== 'hafele' && w !== 'häfele');
+
+  // Inspect <img> tags inside the product section
+  const imgTagMatches = [...productBodyHtml.matchAll(/<img\b[^>]*>/gi)];
+  for (const tagMatch of imgTagMatches) {
+    const tag = tagMatch[0];
+    const src = tag.match(/\b(?:src|data-src|data-zoom-image|data-large)=["']([^"']+)["']/i)?.[1] || '';
+    const alt = tag.match(/\balt=["']([^"']*)["']/i)?.[1] || '';
+    if (!src) continue;
+    const fullUrl = src.startsWith('http') ? src : (src.startsWith('/') ? `https://www.hafele.com${src}` : '');
+    if (!fullUrl || !/images\.hafele\.com|\/INTERSHOP\/static\//i.test(fullUrl)) continue;
+    if (isBannerOrChromeImage(fullUrl, alt)) continue;
+
+    const upgraded = upgradeImageRes(fullUrl);
+    const altLower = alt.toLowerCase();
+    const matchesSku = (skuDigits && fullUrl.includes(skuDigits)) || (masterDigits && fullUrl.includes(masterDigits));
+    const matchesTitle = titleWords.some(w => altLower.includes(w));
+
+    if (matchesSku) skuMatchedImages.push(upgraded);
+    else if (matchesTitle || /gallery|carousel|product|pdp|zoom|thumb/i.test(tag)) galleryImages.push(upgraded);
+  }
+
+  // Also check any raw images.hafele.com URLs in productBodyHtml that contain the SKU or MasterSKU
+  const rawCdnMatches = productBodyHtml.match(/https:\/\/images\.hafele\.com\/is\/image\/hafele\/[^"'\s)]+/gi) || [];
+  for (const rawU of rawCdnMatches) {
+    if (isBannerOrChromeImage(rawU)) continue;
+    const upgraded = upgradeImageRes(rawU);
+    if ((skuDigits && upgraded.includes(skuDigits)) || (masterDigits && upgraded.includes(masterDigits))) {
+      skuMatchedImages.push(upgraded);
+    }
+  }
+
+  // Prioritize: SKU-matched images -> JSON-LD product images -> Product-section gallery images
+  const combinedImages = [...new Set([
+    ...skuMatchedImages,
+    ...ldImages,
+    ...galleryImages
+  ])].slice(0, 6);
+
   const textSnippet = decodeHtml(
-    html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ')
+    productBodyHtml.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ')
   ).slice(0, 4500);
 
   return {
@@ -192,7 +240,7 @@ async function scrapeRenderedHafeleProduct(url, customPrice) {
     subtitle: subtitle || baseTitle,
     sku: finalSku,
     price: finalPrice,
-    images: [...images].slice(0, 6),
+    images: combinedImages,
     textSnippet
   };
 }
