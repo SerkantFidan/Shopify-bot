@@ -10,6 +10,7 @@
     "cors": "latest",
     "dotenv": "latest",
     "express": "latest",
-    "node-cron": "latest"
+    "node-cron": "latest",
+    "nodemailer": "^6.9.16"
   }
 }
