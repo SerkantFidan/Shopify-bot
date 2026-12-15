@@ -52,30 +52,18 @@ async function publishToAllChannels(resourceId) {
   const pubData = await shopifyGraphQL(`{ publications(first: 10) { edges { node { id } } } }`);
   const input = pubData.publications.edges.map(({ node }) => ({ publicationId: node.id }));
   if (input.length) {
-    await shopifyGraphQL(
-      `mutation pub($id: ID!, $input: [PublicationInput!]!) { publishablePublish(id: $id, input: $input) { userErrors { message } } }`,
-      { id: resourceId, input }
-    );
+    await shopifyGraphQL(`mutation pub($id: ID!, $input: [PublicationInput!]!) { publishablePublish(id: $id, input: $input) { userErrors { message } } }`, { id: resourceId, input });
   }
 }
 
 async function findOrCreateCollection(title, productId) {
-  const search = await shopifyGraphQL(
-    `query findCol($q: String!) { collections(first: 5, query: $q) { edges { node { id title } } } }`,
-    { q: `title:'${title.replace(/'/g, "\\'")}'` }
-  );
+  const search = await shopifyGraphQL(`query findCol($q: String!) { collections(first: 5, query: $q) { edges { node { id title } } } }`, { q: `title:'${title.replace(/'/g, "\\'")}'` });
   const existing = search.collections.edges.find(({ node }) => node.title.toLowerCase() === title.trim().toLowerCase())?.node;
   if (existing) {
-    await shopifyGraphQL(
-      `mutation addProd($id: ID!, $productIds: [ID!]!) { collectionAddProducts(id: $id, productIds: $productIds) { userErrors { message } } }`,
-      { id: existing.id, productIds: [productId] }
-    );
+    await shopifyGraphQL(`mutation addProd($id: ID!, $productIds: [ID!]!) { collectionAddProducts(id: $id, productIds: $productIds) { userErrors { message } } }`, { id: existing.id, productIds: [productId] });
     return existing.id;
   }
-  const created = await shopifyGraphQL(
-    `mutation createCol($input: CollectionInput!) { collectionCreate(input: $input) { collection { id } userErrors { message } } }`,
-    { input: { title: title.trim(), products: [productId] } }
-  );
+  const created = await shopifyGraphQL(`mutation createCol($input: CollectionInput!) { collectionCreate(input: $input) { collection { id } userErrors { message } } }`, { input: { title: title.trim(), products: [productId] } });
   const colId = created.collectionCreate.collection?.id;
   if (colId) await publishToAllChannels(colId).catch(() => {});
   return colId;
@@ -87,35 +75,4 @@ function parseHafeleUrl(rawUrl) {
   const prodIdx = parts.indexOf('product');
   const slug = prodIdx !== -1 && parts[prodIdx + 1] ? parts[prodIdx + 1] : parts[0] || 'hafele-product';
   const pathSku = prodIdx !== -1 && parts[prodIdx + 2] ? parts[prodIdx + 2] : '';
-  const masterSku = u.searchParams.get('MasterSKU') || '';
-  const sku = pathSku || masterSku;
-  const formattedSku = /^\d{8}$/.test(sku) ? `${sku.slice(0, 3)}.${sku.slice(3, 5)}.${sku.slice(5)}` : sku;
-  const cleanTitle = slug
-    .replace(/-/g, ' ')
-    .replace(/\bhaefele\b/gi, 'Häfele')
-    .replace(/\bkesseboehmer\b/gi, 'Kesseböhmer')
-    .replace(/\b\w/g, c => c.toUpperCase())
-    .trim();
-  return {
-    title: formattedSku ? `${cleanTitle} (${formattedSku})` : cleanTitle,
-    sku: formattedSku || sku,
-    masterSku,
-    sourceUrl: rawUrl.trim()
-  };
-}
-
-async function fetchPageMetadata(url) {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        'Accept': 'text/html'
-      }
-    });
-    clearTimeout(timer);
-    if (!res.ok) return {};
-    const html = await res.text();
-    const ogTitle =
+  const masterSku =
