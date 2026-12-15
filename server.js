@@ -48,15 +48,6 @@ async function shopifyGraphQL(query, variables = {}) {
   return json.data;
 }
 
-async function generateHtmlDesc(title, details) {
-  if (!ai) return `<p>${title}</p><ul><li>${details || 'Genuine Häfele cabinet hardware'}</li></ul>`;
-  const res = await ai.models.generateContent({
-    model: 'gemini-3.5-flash-lite',
-    contents: `Write a clean HTML product description for KCA Depot for "${title}". Details: ${details}. Use <p>, <ul>, <li> tags only.`
-  });
-  return res.text.trim();
-}
-
 async function publishToAllChannels(resourceId) {
   const pubData = await shopifyGraphQL(`{ publications(first: 10) { edges { node { id } } } }`);
   const input = pubData.publications.edges.map(({ node }) => ({ publicationId: node.id }));
@@ -88,22 +79,99 @@ function parseHafeleUrl(rawUrl) {
   const sku = pathSku || masterSku;
   const formattedSku = /^\d{8}$/.test(sku) ? `${sku.slice(0, 3)}.${sku.slice(3, 5)}.${sku.slice(5)}` : sku;
   const cleanTitle = slug.replace(/-/g, ' ').replace(/\bhaefele\b/gi, 'Häfele').replace(/\bkesseboehmer\b/gi, 'Kesseböhmer').replace(/\b\w/g, c => c.toUpperCase()).trim();
-  return { title: formattedSku ? `${cleanTitle} (${formattedSku})` : cleanTitle, sku: formattedSku || sku, masterSku };
+  return { title: cleanTitle, sku: formattedSku || sku, masterSku };
 }
 
-async function fetchPageMetadata(url) {
+function decodeHtml(str = '') {
+  return str.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim();
+}
+
+async function scrapeHafelePage(url) {
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const res = await fetch(url, { signal: controller.signal, headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html' } });
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml'
+      }
+    });
     clearTimeout(timer);
     if (!res.ok) return {};
     const html = await res.text();
-    const ogTitle = html.match(/property=["']og:title["'][^>]*content=["']([^"']+)["']/i)?.[1] || html.match(/content=["']([^"']+)["'][^>]*property=["']og:title["']/i)?.[1];
-    const ogDesc = html.match(/property=["']og:description["'][^>]*content=["']([^"']+)["']/i)?.[1] || html.match(/name=["']description["'][^>]*content=["']([^"']+)["']/i)?.[1];
-    const ogImage = html.match(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i)?.[1] || html.match(/content=["']([^"']+)["'][^>]*property=["']og:image["']/i)?.[1];
-    return { ogTitle: ogTitle ? ogTitle.replace(/\s*\|\s*HÄFELE.*$/i, '').trim() : '', ogDesc: ogDesc ? ogDesc.trim() : '', ogImage: ogImage && ogImage.startsWith('http') ? ogImage.trim() : '' };
-  } catch { return {}; }
+
+    let title = '', subtitle = '', price = '', sku = '';
+    const images = new Set();
+
+    // 1. Parse JSON-LD Product Schema if present
+    const ldMatches = [...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
+    for (const m of ldMatches) {
+      try {
+        const parsed = JSON.parse(m[1].trim());
+        const items = Array.isArray(parsed) ? parsed : (parsed['@graph'] || [parsed]);
+        for (const obj of items) {
+          if (obj['@type'] === 'Product') {
+            if (obj.name) title = decodeHtml(obj.name);
+            if (obj.description) subtitle = decodeHtml(obj.description);
+            if (obj.sku) sku = decodeHtml(String(obj.sku));
+            if (obj.image) {
+              const imgs = Array.isArray(obj.image) ? obj.image : [obj.image];
+              imgs.forEach(img => {
+                const u = typeof img === 'string' ? img : img?.url;
+                if (u && u.startsWith('http')) images.add(u);
+              });
+            }
+            const offer = Array.isArray(obj.offers) ? obj.offers[0] : obj.offers;
+            if (offer?.price) price = String(offer.price);
+          }
+        }
+      } catch {}
+    }
+
+    // 2. Fallback HTML extractions (H1, subtitle, price, gallery images)
+    if (!title) {
+      const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '');
+      const ogTitle = html.match(/property=["']og:title["'][^>]*content=["']([^"']+)["']/i)?.[1];
+      title = decodeHtml((h1 || ogTitle || '').replace(/\s*\|\s*HÄFELE.*$/i, ''));
+    }
+    if (!subtitle) {
+      const ogDesc = html.match(/property=["']og:description["'][^>]*content=["']([^"']+)["']/i)?.[1]
+        || html.match(/name=["']description["'][^>]*content=["']([^"']+)["']/i)?.[1];
+      if (ogDesc) subtitle = decodeHtml(ogDesc);
+    }
+    if (!price) {
+      const priceMatch = html.match(/"price"\s*:\s*"?(\d+(?:\.\d{1,2})?)"?/i)
+        || html.match(/\$\s*(\d{1,4}(?:,\d{3})*\.\d{2})/);
+      if (priceMatch) price = priceMatch[1].replace(/,/g, '');
+    }
+    const ogImg = html.match(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i)?.[1];
+    if (ogImg && ogImg.startsWith('http')) images.add(ogImg);
+
+    const hafeleImgs = html.match(/https:\/\/images\.hafele\.com\/[^"'\s)]+\.(?:jpg|jpeg|png|webp)/gi) || [];
+    hafeleImgs.forEach(u => {
+      if (!/logo|icon|flag|badge|sprite/i.test(u)) images.add(u);
+    });
+
+    return { title, subtitle, price, sku, images: [...images].slice(0, 8) };
+  } catch {
+    return {};
+  }
+}
+
+async function generateBatchDescriptions(items) {
+  if (!ai || !items.length) return {};
+  try {
+    const promptList = items.map((it, idx) => `${idx}: Title="${it.title}" | SKU="${it.sku}" | Specs="${it.subtitle}"`).join('\n');
+    const res = await ai.models.generateContent({
+      model: 'gemini-3.5-flash-lite',
+      contents: `Generate clean, professional Shopify HTML product descriptions (<p>, <ul>, <li> tags only) for KCA Depot for each Häfele item below. Keep exact specs and SKU accurate; do not invent dimensions or prices. Return ONLY valid JSON mapping index string ("0", "1", ...) to HTML string.\n\n${promptList}`
+    });
+    const cleaned = res.text.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+    return JSON.parse(cleaned);
+  } catch {
+    return {};
+  }
 }
 
 async function createShopifyProductFromPayload(payload) {
@@ -113,15 +181,20 @@ async function createShopifyProductFromPayload(payload) {
   );
   const prod = pRes.productCreate.product;
   if (!prod) throw new Error(JSON.stringify(pRes.productCreate.userErrors));
+
   const variantId = prod.variants.edges[0]?.node?.id;
   if (variantId) {
     const variantInput = { id: variantId, price: String(payload.price || '0.00'), inventoryPolicy: 'CONTINUE' };
     if (payload.sku) variantInput.inventoryItem = { sku: payload.sku };
     await shopifyGraphQL(`mutation updateVar($productId: ID!, $variants: [ProductVariantsBulkInput!]!) { productVariantsBulkUpdate(productId: $productId, variants: $variants) { userErrors { message } } }`, { productId: prod.id, variants: [variantInput] });
   }
-  if (payload.imageUrl) {
-    await shopifyGraphQL(`mutation addMedia($productId: ID!, $media: [CreateMediaInput!]!) { productCreateMedia(productId: $productId, media: $media) { mediaUserErrors { message } } }`, { productId: prod.id, media: [{ originalSource: payload.imageUrl, mediaContentType: 'IMAGE', alt: payload.title }] }).catch(() => {});
+
+  const imageList = Array.isArray(payload.images) && payload.images.length ? payload.images : (payload.imageUrl ? [payload.imageUrl] : []);
+  if (imageList.length) {
+    const media = imageList.map(url => ({ originalSource: url, mediaContentType: 'IMAGE', alt: payload.title }));
+    await shopifyGraphQL(`mutation addMedia($productId: ID!, $media: [CreateMediaInput!]!) { productCreateMedia(productId: $productId, media: $media) { mediaUserErrors { message } } }`, { productId: prod.id, media }).catch(() => {});
   }
+
   if (payload.collectionTitle) await findOrCreateCollection(payload.collectionTitle, prod.id);
   if (payload.status === 'ACTIVE') await publishToAllChannels(prod.id).catch(() => {});
   return prod.id;
@@ -142,36 +215,61 @@ function verifyShopifyWebhook(req, res, next) {
 
 app.get('/admin', (req, res) => res.sendFile(path.resolve('public/admin.html')));
 
-app.post('/api/drafts/product', requireAdmin, async (req, res) => {
-  try {
-    const { title, price, collectionTitle, features, status, sku, vendor } = req.body;
-    const descriptionHtml = await generateHtmlDesc(title, features);
-    const item = { id: crypto.randomUUID(), type: 'CREATE_PRODUCT', summary: `New Product: ${title} ($${price || '0.00'}) ${collectionTitle ? `[Collection: ${collectionTitle}]` : ''}`, payload: { title, price: String(price || '0.00'), sku: sku || '', vendor: vendor || 'Häfele', collectionTitle, descriptionHtml, status: status || 'DRAFT' } };
-    pendingApprovals.unshift(item);
-    res.json({ success: true, item });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
-
 app.post('/api/drafts/bulk-urls', requireAdmin, async (req, res) => {
   try {
     const { lines, collectionTitle = 'Hafele', status = 'DRAFT' } = req.body;
     const rawLines = String(lines || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     if (!rawLines.length) return res.status(400).json({ error: 'Paste at least one URL.' });
-    const createdItems = [];
+
+    const scrapedItems = [];
     for (const line of rawLines) {
-      const [urlPart, pricePart] = line.split('|').map(s => s.trim());
+      const [urlPart, customPrice] = line.split('|').map(s => s.trim());
       if (!urlPart.startsWith('http')) continue;
       const parsed = parseHafeleUrl(urlPart);
-      const meta = await fetchPageMetadata(urlPart);
-      const finalTitle = meta.ogTitle ? (parsed.sku && !meta.ogTitle.includes(parsed.sku) ? `${meta.ogTitle} (${parsed.sku})` : meta.ogTitle) : parsed.title;
-      const price = pricePart && !isNaN(parseFloat(pricePart)) ? parseFloat(pricePart).toFixed(2) : '0.00';
-      const descriptionHtml = await generateHtmlDesc(finalTitle, `Brand: Häfele. SKU: ${parsed.sku || parsed.masterSku || 'N/A'}. ${meta.ogDesc || parsed.title}`);
-      const item = { id: crypto.randomUUID(), type: 'CREATE_PRODUCT', summary: `[${status}] ${finalTitle} — $${price} [Collection: ${collectionTitle}]${meta.ogImage ? ' 🖼️' : ''}`, payload: { title: finalTitle, price, sku: parsed.sku || parsed.masterSku || '', vendor: 'Häfele', collectionTitle, descriptionHtml, imageUrl: meta.ogImage || '', status } };
-      pendingApprovals.unshift(item);
-      createdItems.push(item);
+      const page = await scrapeHafelePage(urlPart);
+      const sku = page.sku || parsed.sku || parsed.masterSku || '';
+      const baseTitle = page.title || parsed.title;
+      const finalTitle = sku && !baseTitle.includes(sku) ? `${baseTitle} (${sku})` : baseTitle;
+      const rawPrice = customPrice || page.price || '0.00';
+      const price = !isNaN(parseFloat(rawPrice)) ? parseFloat(rawPrice).toFixed(2) : '0.00';
+
+      scrapedItems.push({
+        title: finalTitle,
+        subtitle: page.subtitle || baseTitle,
+        sku,
+        price,
+        images: page.images || [],
+        collectionTitle,
+        status
+      });
     }
-    res.json({ success: true, count: createdItems.length });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+
+    const aiDescriptions = await generateBatchDescriptions(scrapedItems);
+
+    scrapedItems.forEach((it, idx) => {
+      const fallbackHtml = `<p>${it.subtitle}</p><ul><li><strong>Brand:</strong> Häfele</li>${it.sku ? `<li><strong>Item No.:</strong> ${it.sku}</li>` : ''}</ul>`;
+      const descriptionHtml = aiDescriptions[String(idx)] || fallbackHtml;
+      pendingApprovals.unshift({
+        id: crypto.randomUUID(),
+        type: 'CREATE_PRODUCT',
+        summary: `[${it.status}] ${it.title} — $${it.price} | ${it.images.length} photo(s) [Collection: ${it.collectionTitle}]`,
+        payload: {
+          title: it.title,
+          price: it.price,
+          sku: it.sku,
+          vendor: 'Häfele',
+          collectionTitle: it.collectionTitle,
+          descriptionHtml,
+          images: it.images,
+          status: it.status
+        }
+      });
+    });
+
+    res.json({ success: true, count: scrapedItems.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/approvals', requireAdmin, (req, res) => res.json({ items: pendingApprovals }));
@@ -211,13 +309,13 @@ app.post('/api/approvals/:id/reject', requireAdmin, (req, res) => {
 
 app.post('/api/chat', async (req, res) => {
   try {
-    if (!ai) return res.json({ reply: 'Assistant is offline (missing GEMINI_API_KEY).' });
+    if (!ai) return res.json({ reply: 'Assistant is offline.' });
     const { message } = req.body;
     const catalogData = await shopifyGraphQL(`{ products(first: 15, query: "status:ACTIVE") { edges { node { title priceRangeV2 { minVariantPrice { amount currencyCode } } totalInventory } } } }`);
     const productsContext = catalogData.products.edges.map(({ node }) => `- ${node.title}: ${node.priceRangeV2.minVariantPrice.amount} ${node.priceRangeV2.minVariantPrice.currencyCode} (Stock: ${node.totalInventory})`).join('\n');
     const response = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: message, config: { systemInstruction: `You are a helpful Shopify store assistant for KCA Depot. Use ONLY this catalog:\n${productsContext}` } });
     res.json({ reply: response.text });
-  } catch (err) { res.status(500).json({ error: 'Assistant unavailable' }); }
+  } catch { res.status(500).json({ error: 'Assistant unavailable' }); }
 });
 
 app.post('/webhooks/orders-create', verifyShopifyWebhook, (req, res) => {
