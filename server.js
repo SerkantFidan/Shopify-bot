@@ -75,4 +75,28 @@ function parseHafeleUrl(rawUrl) {
   const prodIdx = parts.indexOf('product');
   const slug = prodIdx !== -1 && parts[prodIdx + 1] ? parts[prodIdx + 1] : parts[0] || 'hafele-product';
   const pathSku = prodIdx !== -1 && parts[prodIdx + 2] ? parts[prodIdx + 2] : '';
-  const masterSku =
+  const masterSku = u.searchParams.get('MasterSKU') || '';
+  const sku = pathSku || masterSku;
+  const formattedSku = /^\d{8}$/.test(sku) ? `${sku.slice(0, 3)}.${sku.slice(3, 5)}.${sku.slice(5)}` : sku;
+  const cleanTitle = slug.replace(/-/g, ' ').replace(/\bhaefele\b/gi, 'Häfele').replace(/\bkesseboehmer\b/gi, 'Kesseböhmer').replace(/\b\w/g, c => c.toUpperCase()).trim();
+  return { title: formattedSku ? `${cleanTitle} (${formattedSku})` : cleanTitle, sku: formattedSku || sku, masterSku };
+}
+
+async function fetchPageMetadata(url) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(url, { signal: controller.signal, headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html' } });
+    clearTimeout(timer);
+    if (!res.ok) return {};
+    const html = await res.text();
+    const ogTitle = html.match(/property=["']og:title["'][^>]*content=["']([^"']+)["']/i)?.[1] || html.match(/content=["']([^"']+)["'][^>]*property=["']og:title["']/i)?.[1];
+    const ogDesc = html.match(/property=["']og:description["'][^>]*content=["']([^"']+)["']/i)?.[1] || html.match(/name=["']description["'][^>]*content=["']([^"']+)["']/i)?.[1];
+    const ogImage = html.match(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i)?.[1] || html.match(/content=["']([^"']+)["'][^>]*property=["']og:image["']/i)?.[1];
+    return {
+      ogTitle: ogTitle ? ogTitle.replace(/\s*\|\s*HÄFELE.*$/i, '').trim() : '',
+      ogDesc: ogDesc ? ogDesc.trim() : '',
+      ogImage: ogImage && ogImage.startsWith('http') ? ogImage.trim() : ''
+    };
+  } catch { return {}; }
+}
