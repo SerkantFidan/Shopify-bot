@@ -1,5 +1,4 @@
 import path from 'path';
-import nodemailer from 'nodemailer';
 
 export function registerSalesMonitor(app, { shopifyGraphQL, requireAdmin, ai }) {
   const REPORT_TO = process.env.REPORT_TO_EMAIL || 'steve@kcadepot.com';
@@ -124,16 +123,9 @@ Return ONLY valid JSON mapping index ("0", "1", ...) to {"emailSubject","emailBo
     const raw = await fetchPayingCustomers(minDays);
     const customers = await enrichWithOutreachScripts(raw);
 
-    if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
-      throw new Error('Missing SMTP_USER or SMTP_PASS in Render Environment Variables.');
+    if (!process.env.RESEND_API_KEY) {
+      throw new Error('Missing RESEND_API_KEY in Render Environment Variables.');
     }
-
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST || 'smtp.gmail.com',
-      port: parseInt(process.env.SMTP_PORT || '465', 10),
-      secure: parseInt(process.env.SMTP_PORT || '465', 10) === 465,
-      auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
-    });
 
     const rowsHtml = customers.length
       ? customers.map(c => `
@@ -165,13 +157,22 @@ Return ONLY valid JSON mapping index ("0", "1", ...) to {"emailSubject","emailBo
         <p style="margin-top:16px;font-size:12px;color:#64748b;">Manage follow-ups anytime at https://shopify-bot-vylm.onrender.com/sales</p>
       </div>`;
 
-    await transporter.sendMail({
-      from: `"KCA Depot Sales Bot" <${process.env.SMTP_USER}>`,
-      to: REPORT_TO,
-      subject: `KCA Depot Weekly Sales Follow-Up (${customers.length} Inactive Buyers — ${new Date().toLocaleDateString('en-US')})`,
-      html
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${process.env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: process.env.RESEND_FROM || 'KCA Depot Sales Bot <onboarding@resend.dev>',
+        to: [REPORT_TO],
+        subject: `KCA Depot Weekly Sales Follow-Up (${customers.length} Inactive Buyers — ${new Date().toLocaleDateString('en-US')})`,
+        html
+      })
     });
 
+    const result = await resp.json();
+    if (!resp.ok) throw new Error(result.message || 'Resend email failed');
     return { sentTo: REPORT_TO, count: customers.length };
   }
 
