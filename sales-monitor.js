@@ -2,28 +2,28 @@ import path from 'path';
 import nodemailer from 'nodemailer';
 
 export function registerSalesMonitor(app, { shopifyGraphQL, requireAdmin, ai }) {
-  const REPORT_TO = process.env.REPORT_TO_EMAIL || 'info@kcadepot.com';
+  const REPORT_TO = process.env.REPORT_TO_EMAIL || 'steve@kcadepot.com';
 
   async function fetchPayingCustomers(minDaysInactive = 30) {
     const query = `{
-      customers(first: 100, sortKey: UPDATED_AT, reverse: true, query: "orders_count:>0") {
+      orders(first: 250, sortKey: CREATED_AT, reverse: true) {
         edges {
           node {
             id
-            displayName
-            email
-            phone
-            tags
-            numberOfOrders
-            amountSpent { amount currencyCode }
-            lastOrder {
+            name
+            createdAt
+            totalPriceSet { shopMoney { amount currencyCode } }
+            customer {
               id
-              name
-              createdAt
-              totalPriceSet { shopMoney { amount currencyCode } }
-              lineItems(first: 4) {
-                edges { node { title quantity } }
-              }
+              displayName
+              email
+              phone
+              tags
+              numberOfOrders
+              amountSpent { amount currencyCode }
+            }
+            lineItems(first: 4) {
+              edges { node { title quantity } }
             }
           }
         }
@@ -31,17 +31,22 @@ export function registerSalesMonitor(app, { shopifyGraphQL, requireAdmin, ai }) 
     }`;
     const data = await shopifyGraphQL(query);
     const now = Date.now();
-    const results = [];
+    const seen = new Map();
 
-    for (const { node } of data.customers.edges) {
-      const orderCount = parseInt(node.numberOfOrders || '0', 10);
-      if (orderCount < 1 || !node.lastOrder?.createdAt) continue;
+    for (const { node: order } of data.orders.edges) {
+      const cust = order.customer;
+      if (!cust?.id || seen.has(cust.id)) continue;
 
-      const lastDate = new Date(node.lastOrder.createdAt);
+      const orderCount = parseInt(cust.numberOfOrders || '1', 10);
+      if (orderCount < 1) continue;
+
+      const lastDate = new Date(order.createdAt);
       const daysSince = Math.floor((now - lastDate.getTime()) / (1000 * 60 * 60 * 24));
+      seen.set(cust.id, true);
+
       if (daysSince < minDaysInactive) continue;
 
-      const tagsLower = (node.tags || []).map(t => t.toLowerCase());
+      const tagsLower = (cust.tags || []).map(t => t.toLowerCase());
       const tier = tagsLower.some(t => t.includes('wholesal')) ? 'Wholesaler'
         : tagsLower.some(t => t.includes('dealer')) ? 'Dealer'
         : tagsLower.some(t => t.includes('contract')) ? 'Contractor'
@@ -51,25 +56,25 @@ export function registerSalesMonitor(app, { shopifyGraphQL, requireAdmin, ai }) 
         : daysSince >= 60 ? 'At Risk (60-89d)'
         : 'Due (30-59d)';
 
-      const recommendedAction = (daysSince >= 60 || tier !== 'Retail') && node.phone
+      const recommendedAction = (daysSince >= 60 || tier !== 'Retail') && cust.phone
         ? 'Call + Email'
-        : node.email ? 'Email Follow-Up' : 'Call';
+        : cust.email ? 'Email Follow-Up' : 'Call';
 
-      const lastItems = (node.lastOrder.lineItems?.edges || [])
+      const lastItems = (order.lineItems?.edges || [])
         .map(({ node: li }) => `${li.quantity}x ${li.title}`)
         .join(', ') || 'Hardware order';
 
-      results.push({
-        id: node.id,
-        name: node.displayName || node.email || 'Customer',
-        email: node.email || '',
-        phone: node.phone || '',
+      seen.set(cust.id, {
+        id: cust.id,
+        name: cust.displayName || cust.email || 'Customer',
+        email: cust.email || '',
+        phone: cust.phone || '',
         tier,
         orderCount,
-        lifetimeSpend: parseFloat(node.amountSpent?.amount || '0').toFixed(2),
-        lastOrderName: node.lastOrder.name,
+        lifetimeSpend: parseFloat(cust.amountSpent?.amount || '0').toFixed(2),
+        lastOrderName: order.name,
         lastOrderDate: lastDate.toISOString().slice(0, 10),
-        lastOrderTotal: parseFloat(node.lastOrder.totalPriceSet?.shopMoney?.amount || '0').toFixed(2),
+        lastOrderTotal: parseFloat(order.totalPriceSet?.shopMoney?.amount || '0').toFixed(2),
         lastItems,
         daysSince,
         urgency,
@@ -77,7 +82,9 @@ export function registerSalesMonitor(app, { shopifyGraphQL, requireAdmin, ai }) 
       });
     }
 
-    return results.sort((a, b) => b.daysSince - a.daysSince);
+    return Array.from(seen.values())
+      .filter(v => typeof v === 'object')
+      .sort((a, b) => b.daysSince - a.daysSince);
   }
 
   async function enrichWithOutreachScripts(customers) {
@@ -183,7 +190,7 @@ Return ONLY valid JSON mapping index ("0", "1", ...) to {"emailSubject","emailBo
     }
   });
 
-  // Manual or external cron trigger to send weekly email report
+  // Manual POST trigger from /sales button
   app.post('/api/sales/send-weekly-email', requireAdmin, async (req, res) => {
     try {
       const minDays = parseInt(req.body?.days || '30', 10);
@@ -191,6 +198,20 @@ Return ONLY valid JSON mapping index ("0", "1", ...) to {"emailSubject","emailBo
       res.json({ success: true, ...info });
     } catch (err) {
       res.status(500).json({ error: err.message });
+    }
+  });
+
+  // 1-tap bookmarkable trigger (requires ?password=YOUR_ADMIN_PASSWORD in URL)
+  app.get('/api/sales/run-now', requireAdmin, async (req, res) => {
+    try {
+      const minDays = parseInt(req.query.days || '30', 10);
+      const info = await sendWeeklyReportEmail(minDays);
+      res.send(`<body style="font-family:-apple-system,sans-serif;background:#0f172a;color:#38bdf8;padding:40px;text-align:center;">
+        <h2>✅ Report Sent to ${info.sentTo}</h2>
+        <p style="color:#f8fafc;">Found <b>${info.count}</b> inactive buyer(s) (${minDays}+ days).</p>
+      </body>`);
+    } catch (err) {
+      res.status(500).send(`Error: ${err.message}`);
     }
   });
 
