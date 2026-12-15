@@ -12,6 +12,7 @@ app.use(express.static('public'));
 app.use(express.json({ limit: '4mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 
 const ai = process.env.GEMINI_API_KEY ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }) : null;
+const SCRAPER_KEY = process.env.SCRAPER_API_KEY || '33f287156d4549778f8ba339317a4f66aee45a921e4';
 const SHOP = process.env.SHOPIFY_STORE_DOMAIN;
 const CLIENT_ID = process.env.SHOPIFY_CLIENT_ID;
 const CLIENT_SECRET = process.env.SHOPIFY_CLIENT_SECRET;
@@ -82,132 +83,134 @@ function parseHafeleUrl(rawUrl) {
   return { title: cleanTitle, sku: formattedSku || sku, rawSku: sku, masterSku };
 }
 
-const BROWSER_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
-  'Accept': 'application/json, text/html, */*',
-  'Accept-Language': 'en-US,en;q=0.9',
-  'Referer': 'https://www.hafele.com/us/en/'
-};
+function decodeHtml(str = '') {
+  return str.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim();
+}
 
-async function fetchHafeleApiData(skuCandidate) {
-  if (!skuCandidate) return null;
-  const endpoints = [
-    `https://www.hafele.com/INTERSHOP/rest/WFS/Haefele-HAC-Site/-/products/${encodeURIComponent(skuCandidate)}`,
-    `https://www.hafele.com/INTERSHOP/rest/WFS/Haefele-HAC-Site/en_US/products/${encodeURIComponent(skuCandidate)}`
-  ];
-  for (const ep of endpoints) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 7000);
-      const res = await fetch(ep, { signal: controller.signal, headers: { ...BROWSER_HEADERS, 'Accept': 'application/json' } });
-      clearTimeout(timer);
-      if (!res.ok) continue;
-      const data = await res.json();
-      if (!data || !data.sku) continue;
+async function fetchRenderedHtml(targetUrl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    if (SCRAPER_KEY) {
+      const apiUrl = `https://api.scrape.do/?token=${encodeURIComponent(SCRAPER_KEY)}&url=${encodeURIComponent(targetUrl)}&render=true&super=true&geoCode=us&waitUntil=networkidle2`;
+      const res = await fetch(apiUrl, { signal: controller.signal });
+      if (res.ok) return await res.text();
+    }
+    const res = await fetch(targetUrl, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+        'Accept': 'text/html,application/xhtml+xml'
+      }
+    });
+    return res.ok ? await res.text() : '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-      const title = data.productName || data.name || '';
-      const shortDesc = data.shortDescription || data.longDescription || '';
-      const rawPrice = data.salePrice?.value ?? data.listPrice?.value ?? data.price?.value ?? data.prices?.[0]?.value ?? '';
-      const price = rawPrice !== '' && !isNaN(parseFloat(rawPrice)) ? parseFloat(rawPrice).toFixed(2) : '';
+async function scrapeRenderedHafeleProduct(url, customPrice) {
+  const parsed = parseHafeleUrl(url);
+  const html = await fetchRenderedHtml(url);
 
-      const attrs = Array.isArray(data.attributes)
-        ? data.attributes
-            .filter(a => a?.name && a?.value && !/^(internal|erp|sap|id)/i.test(a.name))
-            .slice(0, 12)
-            .map(a => `${a.name}: ${Array.isArray(a.value) ? a.value.join(', ') : a.value}`)
-        : [];
+  let title = '', subtitle = '', price = '', sku = '';
+  const images = new Set();
 
-      const images = [];
-      if (Array.isArray(data.images)) {
-        for (const img of data.images) {
-          const effective = img?.effectiveUrl || img?.url || '';
-          if (effective) {
-            images.push(effective.startsWith('http') ? effective : `https://www.hafele.com${effective}`);
+  if (html) {
+    // 1. Extract JSON-LD Product schema if present in rendered DOM
+    const ldMatches = [...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
+    for (const m of ldMatches) {
+      try {
+        const obj = JSON.parse(m[1].trim());
+        const nodes = Array.isArray(obj) ? obj : (obj['@graph'] || [obj]);
+        for (const n of nodes) {
+          if (n['@type'] === 'Product') {
+            if (n.name) title = decodeHtml(n.name);
+            if (n.description) subtitle = decodeHtml(n.description);
+            if (n.sku) sku = decodeHtml(String(n.sku));
+            const imgs = Array.isArray(n.image) ? n.image : (n.image ? [n.image] : []);
+            imgs.forEach(img => {
+              const u = typeof img === 'string' ? img : img?.url;
+              if (u && u.startsWith('http')) images.add(u);
+            });
+            const offer = Array.isArray(n.offers) ? n.offers[0] : n.offers;
+            if (offer?.price) price = String(offer.price);
           }
         }
-      }
-      return { title, shortDesc, price, attrs, images, sku: data.sku };
-    } catch {}
-  }
-  return null;
-}
+      } catch {}
+    }
 
-async function fetchHafeleHtmlFallback(url) {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
-    const res = await fetch(url, { signal: controller.signal, headers: BROWSER_HEADERS });
-    clearTimeout(timer);
-    if (!res.ok) return {};
-    const html = await res.text();
-    const title = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '').trim()
-      || html.match(/property=["']og:title["'][^>]*content=["']([^"']+)["']/i)?.[1]?.replace(/\s*\|\s*HÄFELE.*$/i, '').trim() || '';
-    const desc = html.match(/property=["']og:description["'][^>]*content=["']([^"']+)["']/i)?.[1]
-      || html.match(/name=["']description["'][^>]*content=["']([^"']+)["']/i)?.[1] || '';
-    const priceMatch = html.match(/"(?:salePrice|listPrice|price)"\s*:\s*\{?\s*"?value"?\s*:?\s*"?(\d+(?:\.\d{1,2})?)"?/i)
-      || html.match(/\$\s*(\d{1,4}(?:,\d{3})*\.\d{2})/);
-    const price = priceMatch ? priceMatch[1].replace(/,/g, '') : '';
-    const imgs = [...new Set((html.match(/https:\/\/images\.hafele\.com\/[^"'\s)]+/gi) || []).filter(u => !/logo|icon|flag|sprite/i.test(u)))];
-    return { title, shortDesc: desc, price, images: imgs.slice(0, 6) };
-  } catch { return {}; }
-}
+    // 2. Extract rendered H1, subtitle, Item no., and dollar price from DOM
+    if (!title) {
+      const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '');
+      if (h1) title = decodeHtml(h1);
+    }
+    if (!subtitle) {
+      const sub = html.match(/<h1[^>]*>[\s\S]*?<\/h1>\s*<(?:p|div|h2)[^>]*>([\s\S]*?)<\/(?:p|div|h2)>/i)?.[1]?.replace(/<[^>]+>/g, '');
+      if (sub && sub.length > 8 && sub.length < 400) subtitle = decodeHtml(sub);
+    }
+    if (!sku) {
+      const itemNo = html.match(/Item\s*no\.?\s*([0-9]{3}\.[0-9]{2}\.[0-9]{3})/i)?.[1];
+      if (itemNo) sku = itemNo;
+    }
+    if (!price) {
+      const priceMatch = html.match(/\$\s*(\d{1,4}(?:,\d{3})*\.\d{2})\s*(?:Per|Suggested|Each|Set)?/i)
+        || html.match(/"price"\s*:\s*"?(\d+(?:\.\d{1,2})?)"?/i);
+      if (priceMatch) price = priceMatch[1].replace(/,/g, '');
+    }
 
-async function findDirectHafeleCdnImages(rawSku, masterSku) {
-  const candidates = [];
-  const clean8 = /^\d{8}$/.test(rawSku) ? rawSku : '';
-  if (clean8) {
-    for (let i = 0; i < 4; i++) {
-      candidates.push(`https://images.hafele.com/is/image/hafele/${clean8}_${i}?wid=1000&hei=1000&fmt=jpg`);
-      candidates.push(`https://images.hafele.com/is/image/hafele/1_${clean8}_${i}?wid=1000&hei=1000&fmt=jpg`);
+    // 3. Extract all rendered gallery product images
+    const imgMatches = html.match(/https:\/\/images\.hafele\.com\/[^"'\s)]+/gi) || [];
+    for (const rawImg of imgMatches) {
+      const cleanImg = rawImg.replace(/&amp;/g, '&');
+      if (/logo|icon|flag|badge|sprite|placeholder/i.test(cleanImg)) continue;
+      images.add(cleanImg);
     }
   }
-  if (masterSku) {
-    candidates.push(`https://images.hafele.com/is/image/hafele/${masterSku}_0?wid=1000&hei=1000&fmt=jpg`);
-  }
-  const valid = [];
-  for (const imgUrl of candidates) {
-    try {
-      const r = await fetch(imgUrl, { method: 'HEAD', headers: BROWSER_HEADERS });
-      const ct = r.headers.get('content-type') || '';
-      const len = parseInt(r.headers.get('content-length') || '0', 10);
-      if (r.ok && ct.startsWith('image/') && len > 2500) valid.push(imgUrl);
-    } catch {}
-  }
-  return [...new Set(valid)].slice(0, 6);
-}
 
-async function resolveHafeleProductAuto(url, customPrice) {
-  const parsed = parseHafeleUrl(url);
-  // 1. Try Intershop REST JSON with raw 8-digit SKU, formatted SKU, or MasterSKU
-  let apiData = await fetchHafeleApiData(parsed.rawSku);
-  if (!apiData && parsed.sku !== parsed.rawSku) apiData = await fetchHafeleApiData(parsed.sku);
-  if (!apiData && parsed.masterSku && parsed.masterSku !== parsed.rawSku) apiData = await fetchHafeleApiData(parsed.masterSku);
+  const finalSku = sku || parsed.sku || parsed.masterSku || '';
+  const baseTitle = title || parsed.title;
+  const finalTitle = finalSku && !baseTitle.includes(finalSku) ? `${baseTitle} (${finalSku})` : baseTitle;
+  const rawPrice = customPrice || price || '0.00';
+  const finalPrice = !isNaN(parseFloat(rawPrice)) ? parseFloat(rawPrice).toFixed(2) : '0.00';
 
-  // 2. Fallback to HTML parsing if REST endpoint didn't return data
-  const htmlData = (!apiData || !apiData.price) ? await fetchHafeleHtmlFallback(url) : {};
+  const textSnippet = html
+    ? decodeHtml(html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ')).slice(0, 4500)
+    : '';
 
-  const sku = parsed.sku || apiData?.sku || parsed.masterSku || '';
-  const baseTitle = apiData?.title || htmlData.title || parsed.title;
-  const title = sku && !baseTitle.includes(sku) ? `${baseTitle} (${sku})` : baseTitle;
-  const rawPrice = customPrice || apiData?.price || htmlData.price || '0.00';
-  const price = !isNaN(parseFloat(rawPrice)) ? parseFloat(rawPrice).toFixed(2) : '0.00';
-  const shortDesc = apiData?.shortDesc || htmlData.shortDesc || baseTitle;
-  const attrs = apiData?.attrs || [];
-
-  let images = [...new Set([...(apiData?.images || []), ...(htmlData.images || [])])].slice(0, 6);
-  if (!images.length) {
-    images = await findDirectHafeleCdnImages(parsed.rawSku, parsed.masterSku);
-  }
-
-  return { title, sku, price, shortDesc, attrs, images };
+  return {
+    title: finalTitle,
+    subtitle: subtitle || baseTitle,
+    sku: finalSku,
+    price: finalPrice,
+    images: [...images].slice(0, 6),
+    textSnippet
+  };
 }
 
 async function uploadImageBufferToShopify(imageUrl, filename) {
-  const imgRes = await fetch(imageUrl, { headers: BROWSER_HEADERS });
-  if (!imgRes.ok) return null;
-  const buffer = Buffer.from(await imgRes.arrayBuffer());
-  if (buffer.length < 1000) return null;
-  const mimeType = imgRes.headers.get('content-type') || 'image/jpeg';
+  const fetchTargets = [imageUrl];
+  if (SCRAPER_KEY) {
+    fetchTargets.push(`https://api.scrape.do/?token=${encodeURIComponent(SCRAPER_KEY)}&url=${encodeURIComponent(imageUrl)}`);
+  }
+
+  let buffer = null;
+  let mimeType = 'image/jpeg';
+  for (const targetUrl of fetchTargets) {
+    try {
+      const imgRes = await fetch(targetUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.hafele.com/' }
+      });
+      if (!imgRes.ok) continue;
+      const buf = Buffer.from(await imgRes.arrayBuffer());
+      if (buf.length > 1500) {
+        buffer = buf;
+        mimeType = imgRes.headers.get('content-type') || 'image/jpeg';
+        break;
+      }
+    } catch {}
+  }
+  if (!buffer) return null;
 
   const staged = await shopifyGraphQL(
     `mutation staged($input: [StagedUploadInput!]!) {
@@ -306,36 +309,30 @@ app.post('/api/drafts/bulk-urls', requireAdmin, async (req, res) => {
     const rawLines = String(lines || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     if (!rawLines.length) return res.status(400).json({ error: 'Paste at least one URL.' });
 
-    const resolvedItems = [];
+    const scraped = [];
     for (const line of rawLines) {
       const [urlPart, customPrice] = line.split('|').map(s => s.trim());
       if (!urlPart.startsWith('http')) continue;
-      const itemData = await resolveHafeleProductAuto(urlPart, customPrice);
-      resolvedItems.push(itemData);
+      const item = await scrapeRenderedHafeleProduct(urlPart, customPrice);
+      scraped.push(item);
     }
 
-    // Single batch Gemini call for all items so it never hits the 15/min free-tier quota
     let aiMap = {};
-    if (ai && resolvedItems.length) {
+    if (ai && scraped.length) {
       try {
-        const promptLines = resolvedItems.map((it, i) => `${i}: Title="${it.title}" | SKU="${it.sku}" | Details="${it.shortDesc}" | Specs="${it.attrs.join('; ')}"`).join('\n');
+        const promptLines = scraped.map((it, i) => `${i}: Title="${it.title}" | SKU="${it.sku}" | Subtitle="${it.subtitle}" | PageText="${it.textSnippet.slice(0, 800)}"`).join('\n');
         const aiRes = await ai.models.generateContent({
           model: 'gemini-3.5-flash-lite',
-          contents: `Write clean Shopify HTML product descriptions (<p>, <ul>, <li> tags only) for KCA Depot for each Häfele item below using the exact details and specs given. Return ONLY valid JSON mapping index ("0", "1", ...) to HTML string:\n${promptLines}`
+          contents: `Write clean Shopify HTML product descriptions (<p>, <ul>, <li> tags only) for KCA Depot for each Häfele item below using the exact specs, finishes, capacity, and dimensions found in the text. Return ONLY valid JSON mapping index ("0", "1", ...) to HTML string:\n${promptLines}`
         });
         const m = (aiRes.text || '').match(/\{[\s\S]*\}/);
         if (m) aiMap = JSON.parse(m[0]);
       } catch {}
     }
 
-    for (let i = 0; i < resolvedItems.length; i++) {
-      const it = resolvedItems[i];
-      const fallbackBullets = [
-        `<li><strong>Brand:</strong> Häfele</li>`,
-        it.sku ? `<li><strong>Item No.:</strong> ${it.sku}</li>` : '',
-        ...it.attrs.map(a => `<li>${a}</li>`)
-      ].filter(Boolean).join('');
-      const descriptionHtml = aiMap[String(i)] || `<p>${it.shortDesc}</p><ul>${fallbackBullets}</ul>`;
+    for (let i = 0; i < scraped.length; i++) {
+      const it = scraped[i];
+      const descriptionHtml = aiMap[String(i)] || `<p>${it.subtitle}</p><ul><li><strong>Brand:</strong> Häfele</li>${it.sku ? `<li><strong>Item No.:</strong> ${it.sku}</li>` : ''}</ul>`;
       const msrpNum = parseFloat(it.price) || 0;
       const tierPreview = msrpNum > 0
         ? ` | W:$${(msrpNum * 0.5).toFixed(2)} D:$${(msrpNum * 0.7).toFixed(2)} C:$${(msrpNum * 0.85).toFixed(2)}`
@@ -358,7 +355,7 @@ app.post('/api/drafts/bulk-urls', requireAdmin, async (req, res) => {
       });
     }
 
-    res.json({ success: true, count: resolvedItems.length });
+    res.json({ success: true, count: scraped.length });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
