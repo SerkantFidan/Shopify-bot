@@ -89,10 +89,10 @@ function decodeHtml(str = '') {
 
 async function fetchRenderedHtml(targetUrl) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
+  const timer = setTimeout(() => controller.abort(), 45000);
   try {
     if (SCRAPER_KEY) {
-      const apiUrl = `https://api.scrape.do/?token=${encodeURIComponent(SCRAPER_KEY)}&url=${encodeURIComponent(targetUrl)}&render=true&super=true&geoCode=us&waitUntil=networkidle2`;
+      const apiUrl = `https://api.scrape.do/?token=${encodeURIComponent(SCRAPER_KEY)}&url=${encodeURIComponent(targetUrl)}&render=true&super=true&geoCode=us&waitUntil=load&customWait=2500`;
       const res = await fetch(apiUrl, { signal: controller.signal });
       if (res.ok) return await res.text();
     }
@@ -104,6 +104,8 @@ async function fetchRenderedHtml(targetUrl) {
       }
     });
     return res.ok ? await res.text() : '';
+  } catch {
+    return '';
   } finally {
     clearTimeout(timer);
   }
@@ -117,7 +119,6 @@ async function scrapeRenderedHafeleProduct(url, customPrice) {
   const images = new Set();
 
   if (html) {
-    // 1. Extract JSON-LD Product schema if present in rendered DOM
     const ldMatches = [...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
     for (const m of ldMatches) {
       try {
@@ -140,7 +141,6 @@ async function scrapeRenderedHafeleProduct(url, customPrice) {
       } catch {}
     }
 
-    // 2. Extract rendered H1, subtitle, Item no., and dollar price from DOM
     if (!title) {
       const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '');
       if (h1) title = decodeHtml(h1);
@@ -159,7 +159,6 @@ async function scrapeRenderedHafeleProduct(url, customPrice) {
       if (priceMatch) price = priceMatch[1].replace(/,/g, '');
     }
 
-    // 3. Extract all rendered gallery product images
     const imgMatches = html.match(/https:\/\/images\.hafele\.com\/[^"'\s)]+/gi) || [];
     for (const rawImg of imgMatches) {
       const cleanImg = rawImg.replace(/&amp;/g, '&');
