@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KCA Depot — Sales Follow-Up Bot</title>
+  <style>
+    body { font-family: -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 18px; }
+    .box { max-width: 900px; margin: 0 auto; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    h1 { font-size: 1.4rem; color: #38bdf8; margin: 0 0 12px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
+    .row > div { flex: 1; min-width: 160px; }
+    label { display: block; font-size: 0.82rem; color: #94a3b8; margin-bottom: 4px; }
+    input, select { width: 100%; box-sizing: border-box; background: #0f172a; border: 1px solid #475569; border-radius: 8px; color: #fff; padding: 10px; font-size: 0.95rem; }
+    button, .btn { display: inline-block; background: #0284c7; color: #fff; border: none; border-radius: 8px; padding: 10px 14px; font-weight: 600; cursor: pointer; text-decoration: none; font-size: 0.9rem; margin-top: 4px; }
+    .green { background: #16a34a; }
+    .amber { background: #d97706; }
+    .cust { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 14px; margin-top: 12px; }
+    .badge { display: inline-block; padding: 3px 8px; border-radius: 6px; font-size: 0.78rem; font-weight: 700; background: #334155; color: #38bdf8; margin-right: 6px; }
+    .script { background: #1e293b; border-left: 3px solid #38bdf8; padding: 10px; margin: 8px 0; font-size: 0.86rem; color: #cbd5e1; border-radius: 4px; }
+    .msg { margin-top: 10px; color: #38bdf8; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>KCA Depot — Sales Management &amp; Reorder Bot</h1>
+    <div class="card">
+      <div class="row">
+        <div>
+          <label>Admin Password</label>
+          <input type="password" id="pass" placeholder="Enter ADMIN_PASSWORD" />
+        </div>
+        <div>
+          <label>Inactive Since (Days)</label>
+          <select id="days">
+            <option value="15">15+ Days</option>
+            <option value="30" selected>30+ Days (Weekly Default)</option>
+            <option value="45">45+ Days</option>
+            <option value="60">60+ Days</option>
+          </select>
+        </div>
+        <div>
+          <button onclick="scan()">Scan Inactive Buyers</button>
+          <button class="green" id="emailBtn" onclick="sendEmail()">Email Report to steve@kcadepot.com</button>
+        </div>
+      </div>
+      <div id="status" class="msg"></div>
+    </div>
+    <div id="list"></div>
+  </div>
+  <script>
+    const p = document.getElementById('pass');
+    p.value = localStorage.getItem('kca_pass') || '';
+    p.oninput = () => localStorage.setItem('kca_pass', p.value);
+    const hdr = () => ({ 'Content-Type': 'application/json', 'x-admin-password': p.value });
+
+    async function scan() {
+      const st = document.getElementById('status'), list = document.getElementById('list');
+      st.textContent = 'Scanning Shopify buyers with 1+ orders...';
+      try {
+        const days = document.getElementById('days').value;
+        const r = await fetch(`/api/sales/inactive?days=${days}`, { headers: hdr() });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || 'Failed');
+        st.textContent = `Found ${d.count} past buyer(s) inactive for ${days}+ days (zero-order accounts excluded).`;
+        list.innerHTML = d.customers.map(c => {
+          const mailHref = c.email ? `mailto:${encodeURIComponent(c.email)}?subject=${encodeURIComponent(c.emailSubject || 'Checking in from KCA Depot')}&body=${encodeURIComponent(c.emailBody || '')}` : '';
+          const telHref = c.phone ? `tel:${c.phone.replace(/[^+\d]/g, '')}` : '';
+          return `<div class="cust">
+            <div><span class="badge">${c.urgency}</span><span class="badge">${c.tier}</span><strong>${c.name}</strong> — Last bought <b>${c.daysSince} days ago</b> (${c.lastOrderDate}, $${c.lastOrderTotal})</div>
+            <div style="font-size:0.85rem;color:#94a3b8;margin-top:4px;">Total Orders: ${c.orderCount} ($${c.lifetimeSpend}) • Last Items: ${c.lastItems} • Recommended: <b>${c.recommendedAction}</b></div>
+            <div class="script"><b>Call Note:</b> ${c.callNote || 'Follow up on upcoming hardware orders.'}<br><b>Draft Email:</b> ${c.emailBody || ''}</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              ${telHref ? `<a class="btn amber" href="${telHref}">Call ${c.phone}</a>` : ''}
+              ${mailHref ? `<a class="btn green" href="${mailHref}">Email ${c.email}</a>` : ''}
+            </div>
+          </div>`;
+        }).join('');
+      } catch (e) { st.textContent = 'Error: ' + e.message; }
+    }
+
+    async function sendEmail() {
+      const btn = document.getElementById('emailBtn'), st = document.getElementById('status');
+      btn.disabled = true; st.textContent = 'Sending weekly report to steve@kcadepot.com...';
+      try {
+        const r = await fetch('/api/sales/send-weekly-email', { method: 'POST', headers: hdr(), body: JSON.stringify({ days: document.getElementById('days').value }) });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || 'Failed');
+        st.textContent = `Sent weekly report (${d.count} inactive buyers) to ${d.sentTo}!`;
+      } catch (e) { st.textContent = 'Error: ' + e.message; } finally { btn.disabled = false; }
+    }
+
+    if (p.value) scan();
+  </script>
+</body>
+</html>
