@@ -125,4 +125,184 @@ Return ONLY valid JSON with keys: "title", "sku", "msrp", "descriptionHtml", "im
     const price = chosenPrice && !isNaN(parseFloat(chosenPrice)) ? parseFloat(chosenPrice).toFixed(2) : '0.00';
 
     const validImages = (Array.isArray(data.images) ? data.images : [])
-      .filter(u => typeof u === 'string' && /^
+      .filter(u => typeof u === 'string' && /^https:\/\/.+\.(jpg|jpeg|png|webp)(\?.*)?$/i.test(u.trim()))
+      .map(u => u.trim())
+      .slice(0, 6);
+
+    return {
+      title: finalTitle,
+      sku: finalSku,
+      price,
+      descriptionHtml: data.descriptionHtml || fallback.descriptionHtml,
+      images: validImages
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+async function createShopifyProductFromPayload(payload) {
+  const pRes = await shopifyGraphQL(
+    `mutation createProd($input: ProductInput!) {
+      productCreate(input: $input) {
+        product { id variants(first: 1) { edges { node { id } } } }
+        userErrors { field message }
+      }
+    }`,
+    {
+      input: {
+        title: payload.title,
+        descriptionHtml: payload.descriptionHtml,
+        status: payload.status || 'DRAFT',
+        vendor: payload.vendor || 'Häfele',
+        tags: ['Hafele', 'Häfele']
+      }
+    }
+  );
+  const prod = pRes.productCreate.product;
+  if (!prod) throw new Error(JSON.stringify(pRes.productCreate.userErrors));
+
+  const variantId = prod.variants.edges[0]?.node?.id;
+  if (variantId) {
+    const variantInput = { id: variantId, price: String(payload.price || '0.00'), inventoryPolicy: 'CONTINUE' };
+    if (payload.sku) variantInput.inventoryItem = { sku: payload.sku };
+    await shopifyGraphQL(
+      `mutation updateVar($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+        productVariantsBulkUpdate(productId: $productId, variants: $variants) { userErrors { message } }
+      }`,
+      { productId: prod.id, variants: [variantInput] }
+    );
+  }
+
+  const imageList = Array.isArray(payload.images) && payload.images.length ? payload.images : [];
+  if (imageList.length) {
+    const media = imageList.map(url => ({ originalSource: url, mediaContentType: 'IMAGE', alt: payload.title }));
+    await shopifyGraphQL(
+      `mutation addMedia($productId: ID!, $media: [CreateMediaInput!]!) {
+        productCreateMedia(productId: $productId, media: $media) { mediaUserErrors { message } }
+      }`,
+      { productId: prod.id, media }
+    ).catch(() => {});
+  }
+
+  if (payload.collectionTitle) await findOrCreateCollection(payload.collectionTitle, prod.id);
+  if (payload.status === 'ACTIVE') await publishToAllChannels(prod.id).catch(() => {});
+  return prod.id;
+}
+
+function requireAdmin(req, res, next) {
+  const pass = req.headers['x-admin-password'] || req.query.password;
+  if (pass !== ADMIN_PASS) return res.status(401).json({ error: 'Unauthorized' });
+  next();
+}
+
+function verifyShopifyWebhook(req, res, next) {
+  const hmac = req.get('X-Shopify-Hmac-Sha256');
+  const hash = crypto.createHmac('sha256', process.env.SHOPIFY_WEBHOOK_SECRET || '').update(req.rawBody, 'utf8').digest('base64');
+  if (hash !== hmac) return res.status(401).send('Invalid signature');
+  next();
+}
+
+app.get('/admin', (req, res) => res.sendFile(path.resolve('public/admin.html')));
+
+app.post('/api/drafts/bulk-urls', requireAdmin, async (req, res) => {
+  try {
+    const { lines, collectionTitle = 'Hafele', status = 'DRAFT' } = req.body;
+    const rawLines = String(lines || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (!rawLines.length) return res.status(400).json({ error: 'Paste at least one URL.' });
+
+    let added = 0;
+    for (const line of rawLines) {
+      const [urlPart, customPrice] = line.split('|').map(s => s.trim());
+      if (!urlPart.startsWith('http')) continue;
+      const parsed = parseHafeleUrl(urlPart);
+      const itemData = await resolveHafeleProductWithSearch(urlPart, parsed, customPrice);
+      const msrpNum = parseFloat(itemData.price) || 0;
+      const tierPreview = msrpNum > 0
+        ? ` | W:$${(msrpNum * 0.5).toFixed(2)} D:$${(msrpNum * 0.7).toFixed(2)} C:$${(msrpNum * 0.85).toFixed(2)}`
+        : '';
+
+      pendingApprovals.unshift({
+        id: crypto.randomUUID(),
+        type: 'CREATE_PRODUCT',
+        summary: `[${status}] ${itemData.title} — MSRP $${itemData.price}${tierPreview} | ${itemData.images.length} photo(s) [Collection: ${collectionTitle}]`,
+        payload: {
+          title: itemData.title,
+          price: itemData.price,
+          sku: itemData.sku,
+          vendor: 'Häfele',
+          collectionTitle,
+          descriptionHtml: itemData.descriptionHtml,
+          images: itemData.images,
+          status
+        }
+      });
+      added++;
+    }
+
+    res.json({ success: true, count: added });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/approvals', requireAdmin, (req, res) => res.json({ items: pendingApprovals }));
+
+app.post('/api/approvals/approve-all', requireAdmin, async (req, res) => {
+  let approvedCount = 0;
+  const errors = [];
+  for (const item of [...pendingApprovals]) {
+    try {
+      if (item.type === 'CREATE_PRODUCT') await createShopifyProductFromPayload(item.payload);
+      else if (item.type === 'TAG_CUSTOMER') await shopifyGraphQL(`mutation addTags($id: ID!, $tags: [String!]!) { tagsAdd(id: $id, tags: $tags) { userErrors { field message } } }`, { id: item.payload.customerId, tags: item.payload.tags });
+      const idx = pendingApprovals.findIndex(x => x.id === item.id);
+      if (idx !== -1) pendingApprovals.splice(idx, 1);
+      approvedCount++;
+    } catch (err) { errors.push(`${item.summary}: ${err.message}`); }
+  }
+  res.json({ success: true, approvedCount, errors });
+});
+
+app.post('/api/approvals/:id/approve', requireAdmin, async (req, res) => {
+  const idx = pendingApprovals.findIndex(x => x.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Not found' });
+  const item = pendingApprovals[idx];
+  try {
+    if (item.type === 'CREATE_PRODUCT') await createShopifyProductFromPayload(item.payload);
+    else if (item.type === 'TAG_CUSTOMER') await shopifyGraphQL(`mutation addTags($id: ID!, $tags: [String!]!) { tagsAdd(id: $id, tags: $tags) { userErrors { field message } } }`, { id: item.payload.customerId, tags: item.payload.tags });
+    pendingApprovals.splice(idx, 1);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/approvals/:id/reject', requireAdmin, (req, res) => {
+  const idx = pendingApprovals.findIndex(x => x.id === req.params.id);
+  if (idx !== -1) pendingApprovals.splice(idx, 1);
+  res.json({ success: true });
+});
+
+app.post('/api/chat', async (req, res) => {
+  try {
+    if (!ai) return res.json({ reply: 'Assistant is offline.' });
+    const { message } = req.body;
+    const catalogData = await shopifyGraphQL(`{ products(first: 15, query: "status:ACTIVE") { edges { node { title priceRangeV2 { minVariantPrice { amount currencyCode } } totalInventory } } } }`);
+    const productsContext = catalogData.products.edges.map(({ node }) => `- ${node.title}: ${node.priceRangeV2.minVariantPrice.amount} ${node.priceRangeV2.minVariantPrice.currencyCode} (Stock: ${node.totalInventory})`).join('\n');
+    const response = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: message, config: { systemInstruction: `You are a helpful Shopify store assistant for KCA Depot. Use ONLY this catalog:\n${productsContext}` } });
+    res.json({ reply: response.text });
+  } catch { res.status(500).json({ error: 'Assistant unavailable' }); }
+});
+
+app.post('/webhooks/orders-create', verifyShopifyWebhook, (req, res) => {
+  res.status(200).send('OK');
+  const totalPrice = parseFloat(req.body.total_price || 0);
+  const customerId = req.body.customer?.admin_graphql_api_id;
+  if (totalPrice >= 250 && customerId) {
+    pendingApprovals.unshift({ id: crypto.randomUUID(), type: 'TAG_CUSTOMER', summary: `High-Value Order ($${totalPrice}) — Tag Customer VIP?`, payload: { customerId, tags: ['VIP', 'High-Value'] } });
+  }
+});
+
+app.post('/webhooks/inventory-update', verifyShopifyWebhook, (req, res) => res.status(200).send('OK'));
+app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }));
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, '0.0.0.0', () => console.log(`Shopify Bot running on port ${PORT}`));
